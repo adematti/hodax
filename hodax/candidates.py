@@ -1,4 +1,4 @@
-"""Galaxy candidates: the halo centres and halo particles that a HOD may populate."""
+"""Galaxy candidates: the halo centres and halo particles that a HOD may populate, and galaxies drawn among them."""
 
 import math
 from dataclasses import dataclass, fields, replace
@@ -277,6 +277,89 @@ class Candidates:
         # Rounding in the modulo may return the upper edge of the box
         positions[positions >= self.boxsize] = 0.
         return positions
+
+
+def draw_galaxies(candidates, params, occupation, density=None, seed=42):
+    """
+    Draw a catalogue of galaxies, or one catalogue for each of several tracers in the same halos.
+
+    A halo has one central galaxy at most. The satellites of a tracer may depend on the tracer of the central galaxy (conformity).
+
+    Parameters
+    ----------
+    candidates : Candidates, dict
+        With several tracers, dictionary of the candidates of each of them if they differ, e.g. by :meth:`Candidates.add_outer_satellites`. They have the same halos.
+    params : dict
+        HOD parameters, with the velocity biases 'alpha_c' (default: 0) and 'alpha_s' (default: 1). With several tracers, dictionary of the parameters of each of them.
+    occupation : callable, dict
+        Function of (params, logmass, properties) returning an :class:`Occupation`. With several tracers, dictionary of the function of each of them.
+        In the halos where the sum of the numbers of centrals exceeds 1, the first tracers of this dictionary take the place of the last ones.
+    density : float, dict, optional
+        Maximum density of the galaxies, in (h/Mpc)^3, above which they are randomly removed (default: no maximum). With several tracers, dictionary of the density of some of them.
+    seed : int, numpy.random.Generator, default=42
+        Seed of the random numbers.
+
+    Returns
+    -------
+    galaxies : Candidates, dict
+        Candidates that host a galaxy, with weights of 1. Their positions include the velocity biases. With several tracers, dictionary of the galaxies of each of them.
+
+    Notes
+    -----
+    The mean correlation functions of these catalogues are those of :func:`compute_correlation2`, if the halos are completely sampled. If not, the weights of the candidates increase their
+    probability, up to 1, as in AbacusHOD. The number of galaxies is then right, but the numbers of pairs of satellites of a same halo, and those of a central and a satellite without
+    conformity, are too large by the inverse of the sampling rate.
+    """
+    if not isinstance(occupation, dict):
+        density = {} if density is None else {'galaxies': density}
+        return draw_galaxies(candidates, {'galaxies': params}, {'galaxies': occupation}, density=density, seed=seed)['galaxies']
+    rng, density = np.random.default_rng(seed), density or {}
+    if not isinstance(candidates, dict): candidates = dict.fromkeys(occupation, candidates)
+    halo_ids = np.unique(np.concatenate([tracer_candidates.halo_id for tracer_candidates in candidates.values()]))
+
+    halos, ncen, nsat, nsat_with_central, probabilities = {}, {}, {}, {}, {}
+    for tracer, function in occupation.items():
+        tracer_candidates = candidates[tracer]
+        mean = function(params[tracer], tracer_candidates.logmass, tracer_candidates.properties)
+        halos[tracer], is_centre, nsat[tracer] = np.searchsorted(halo_ids, tracer_candidates.halo_id), ~tracer_candidates.is_satellite, np.asarray(mean.nsat)
+        # Mean number of satellites with a central galaxy of the same tracer or of another one, if it changes this number
+        with_central = {name: value for name, value in (mean.nsat_others or {}).items() if name in occupation} | {tracer: mean.nsat_conformity}
+        nsat_with_central[tracer] = {name: np.asarray(value) for name, value in with_central.items() if value is not None}
+        # Mean number of centrals of each halo, and probability to draw one
+        ncen[tracer], probabilities[tracer] = np.zeros(len(halo_ids)), np.zeros(len(halo_ids))
+        ncen[tracer][halos[tracer][is_centre]] = np.asarray(mean.ncen)[is_centre]
+        probabilities[tracer][halos[tracer][is_centre]] = (np.asarray(mean.ncen) * tracer_candidates.weights)[is_centre]
+
+    # Fraction of the galaxies that are kept. They are removed after the draw if satellites depend on the central galaxies, which matter even if they are removed.
+    # Otherwise, they are removed before, so as not to take the place of another tracer
+    fractions = dict.fromkeys(occupation, 1.)
+    for tracer, limit in density.items():
+        tracer_candidates, halo = candidates[tracer], halos[tracer]
+        nsat_mean = nsat[tracer] + sum(ncen[name][halo] * (value - nsat[tracer]) for name, value in nsat_with_central[tracer].items())
+        ngalaxies = np.sum(tracer_candidates.weights * np.where(tracer_candidates.is_satellite, nsat_mean, ncen[tracer][halo]))
+        fractions[tracer] = min(limit * tracer_candidates.boxsize**3 / ngalaxies, 1.)
+    removed_after = {tracer: bool(nsat_with_central[tracer]) or any(tracer in with_central for with_central in nsat_with_central.values()) for tracer in occupation}
+
+    # Index of the tracer of the central galaxy of each halo, -1 if there is none
+    index, central, uniform, cumulative = {tracer: itracer for itracer, tracer in enumerate(occupation)}, np.full(len(halo_ids), -1), rng.uniform(size=len(halo_ids)), 0.
+    for tracer in occupation:
+        previous, cumulative = cumulative, cumulative + probabilities[tracer] * (1. if removed_after[tracer] else fractions[tracer])
+        central[(uniform >= previous) & (uniform < cumulative)] = index[tracer]
+
+    galaxies = {}
+    for tracer in occupation:
+        tracer_candidates, halo_central = candidates[tracer], central[halos[tracer]]
+        nsat_drawn = nsat[tracer] * tracer_candidates.weights
+        for name, value in nsat_with_central[tracer].items():
+            # The probability of the central galaxy already includes the sampling of the halo
+            nsat_drawn = np.where(halo_central == index[name], value * tracer_candidates.weights / tracer_candidates.halo_weights, nsat_drawn)
+        if not removed_after[tracer]: nsat_drawn = nsat_drawn * fractions[tracer]
+        kept = np.where(tracer_candidates.is_satellite, rng.uniform(size=tracer_candidates.size) < nsat_drawn, halo_central == index[tracer])
+        if removed_after[tracer]: kept &= rng.uniform(size=tracer_candidates.size) < fractions[tracer]
+        drawn, ones = tracer_candidates[kept], np.ones(np.count_nonzero(kept))
+        positions = drawn.get_positions(alpha_c=params[tracer].get('alpha_c', 0.), alpha_s=params[tracer].get('alpha_s', 1.))
+        galaxies[tracer] = replace(drawn, positions=positions, weights=ones, halo_weights=ones)
+    return galaxies
 
 
 def rank_environment(filenames, mass_edges=np.logspace(11., 15.5, 101)):

@@ -53,7 +53,7 @@ Do not extrapolate. The prior should not exceed the range of the table. The proj
 
 There is one entry per triplet of labels, so there must be few of them. The labels are nodes in halo mass, with the same random choice as above. The multipoles are counted from the spherical harmonics of the neighbours of each candidate, without a loop over triplets. The random positions of the usual estimator are replaced by a uniform grid, whose size is `grid_size`.
 
-`compute_particle3_correlation`, with probabilities equal to 1, measures the three-point function of a catalogue of galaxies in the same way.
+`compute_box_particle3_correlation` measures the three-point function of a catalogue of galaxies in a box in the same way.
 
 ## Changes of the candidates
 
@@ -72,6 +72,28 @@ These methods of `Candidates` return new candidates, to be counted in another ta
 The numbers of pairs are quadratic in `tilt` and in `fraction`. Predictions from three tables, e.g. at 0, 0.5 and 1 for `fraction`, therefore give the pairs at any other value exactly. The pairs of centres do not depend on them. They can be given to the next tables with `known_counts`, instead of being counted again.
 
 ELGs live in halos of low mass, which are numerous. `subsample` keeps the time and the memory reasonable. With 40,000 centres and 20,000 particles per 0.1 dex in a box of 500 Mpc/h, the noise is about 1% for the projected correlation function and the monopole, and 3% for the quadrupole. Add the outer satellites first, then subsample, then add the redshift errors.
+
+## Measurements of a survey
+
+`compute_particle2_correlation` uses the estimator of [Landy and Szalay 1993](https://ui.adsabs.harvard.edu/abs/1993ApJ...412...64L), (DD - DR - RD + RR) / RR, in bins of rp and pi, or of s and mu. The bins are then summed over pi for the projected correlation function, or projected on Legendre polynomials.
+
+At small separations, the bins of pi or mu contain few random pairs. The mean of 1 / RR is larger than the inverse of the mean of RR, by the inverse of the number of pairs in the bin, so the correlation function is too large. With 13 pairs per bin, the monopole of a toy survey was 7% too large. The remedy is to use more random points: the number of pairs grows as their square, and 100 pairs per bin reduce the bias to 1%.
+
+The regions of the jackknife are groups of galaxies on the sky, of similar sizes. The pairs between two regions are weighted as in [Mohammad and Percival 2022](https://arxiv.org/abs/2109.07071).
+
+## Covariance matrix
+
+A joint fit has many elements: several statistics of several tracers and their cross-correlations. The covariance matrix that [examples/compute_covariance.py](../examples/compute_covariance.py) calculates has three pieces, C_ij = R_ij e_i e_j + N_ij:
+
+- The errors e are those of the jackknife. They include the properties of the data, but the number of regions is too small for the whole matrix.
+- The correlations R are those of the measurements in many small boxes. `draw_galaxies` populates all the tracers in the same halos, with one central galaxy at most per halo.
+- The noise of the simulation N comes from its finite volume. It is the covariance of the expected correlation functions of the small boxes, divided by the ratio of the volumes.
+
+The inverse is multiplied by (n - p - 2) / (n - 1), for n boxes and p elements ([Hartlap et al. 2007](https://arxiv.org/abs/astro-ph/0608064)).
+
+This assumes that everything in the errors of the data has the correlations of the boxes. If a survey has a noise that they do not have, for example because its completeness varies on the sky, its share of the errors has other correlations. Compare the correlations of the jackknife with R before the fit.
+
+The small boxes need parameters close to those of the data. Fit each tracer alone first, with its jackknife covariance matrix.
 
 ## Format of the tables
 

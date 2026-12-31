@@ -179,10 +179,9 @@ def _count2_to_correlation(npairs, ngalaxies1, ngalaxies2, edges, pimax, ells, b
     return npairs.T * boxsize**3 / (ngalaxies1 * ngalaxies2 * volume) - (jnp.asarray(ells) == 0)[:, None]
 
 
-def _compute_count2(catalogs, edges, pimax, ells, boxsize, nlabels=0, nthreads=None):
-    # Weighted pairs within a catalog, or between two, of shape (nbins, nells), for each pair of labels if any.
-    # A catalog is a tuple of positions, weights, and labels if any.
-    from cucount.numpy import BinAttrs, MeshAttrs, Particles, SplitAttrs, count2
+def _compute_count2(*particles, edges, pimax, ells, boxsize, nlabels=0, nthreads=None):
+    # Weighted pairs within a sample of particles, or between two, of shape (nbins, nells), for each pair of labels if any, which are the splits of the particles
+    from cucount.numpy import BinAttrs, MeshAttrs, SplitAttrs, count2
     if ells is None:
         battrs = BinAttrs(rp=(edges, 'z'), pi=(np.array([-pimax, pimax]), 'z'))
     else:
@@ -191,25 +190,27 @@ def _compute_count2(catalogs, edges, pimax, ells, boxsize, nlabels=0, nthreads=N
     if nlabels:
         kwargs['spattrs'] = SplitAttrs(mode='matrix', nsplits=nlabels)
     # The periodic box is centred on 0
-    particles = [Particles(positions - boxsize / 2., weights=[weights], splits=labels[0] if labels else None) for positions, weights, *labels in catalogs]
+    particles = [particle.clone(positions=particle.positions - boxsize / 2.) for particle in particles]
     mattrs = MeshAttrs(*particles, boxsize=boxsize, periodic=True, battrs=battrs, backend='cpu')
     tuning = {} if nthreads is None else {'nthreads': nthreads}
     return count2(particles[0], particles[-1], battrs=battrs, mattrs=mattrs, backend='cpu', tuning=tuning, **kwargs)['weight']
 
 
-def compute_particle2_correlation(candidates, probabilities, edges, pimax=40., ells=None, nthreads=None):
+def compute_box_particle2_correlation(*particles, edges, boxsize, pimax=40., ells=None, nthreads=None):
     """
-    Expected correlation function, from one count of the candidate pairs weighted by their probabilities.
+    Correlation function of particles in a periodic box, from one count of their pairs.
 
-    All the candidates are assumed to be independent, also within a halo, which excludes conformity.
+    The particles are galaxies, e.g. those of :func:`draw_galaxies`, or candidates weighted by their probability to host a galaxy. The latter give the expected
+    correlation function if all the candidates are independent, also within a halo, which excludes conformity.
 
     Parameters
     ----------
-    candidates : Candidates
-    probabilities : array of shape (size,)
-        Probability that each candidate hosts a galaxy.
+    particles : cucount.numpy.Particles
+        Positions in [0, boxsize), in Mpc/h, and weights, of one sample, or of two for their cross-correlation. The line of sight is z.
     edges : array
         Edges of the bins in rp, or in s for the multipoles, in Mpc/h. They exclude 0.
+    boxsize : float
+        Side of the box, in Mpc/h.
     pimax : float, default=40.
         Maximum line-of-sight separation of the projected correlation function, in Mpc/h.
     ells : list of int, optional
@@ -222,12 +223,14 @@ def compute_particle2_correlation(candidates, probabilities, edges, pimax=40., e
     correlation : array
         Projected correlation function, of shape (nbins,), or multipoles, of shape (nells, nbins).
     """
-    edges = np.asarray(edges)
+    from cucount.numpy import WeightAttrs
+    edges, wattrs = np.asarray(edges), WeightAttrs()
     if ells is not None: pimax, ells = None, np.asarray(ells)
-    selected = probabilities > 0.
-    npairs = _compute_count2([(candidates.positions[selected], probabilities[selected])], edges, pimax, ells, candidates.boxsize, nthreads=nthreads)
-    ngalaxies = probabilities.sum()
-    return np.asarray(_count2_to_correlation(npairs, ngalaxies, ngalaxies, edges, pimax, ells, candidates.boxsize))
+    # Many candidates have a null probability
+    particles = [particle[wattrs(particle) != 0.] for particle in particles]
+    npairs = _compute_count2(*particles, edges=edges, pimax=pimax, ells=ells, boxsize=boxsize, nthreads=nthreads)
+    ngalaxies = [wattrs(particle).sum() for particle in particles]
+    return np.asarray(_count2_to_correlation(npairs, ngalaxies[0], ngalaxies[-1], edges, pimax, ells, boxsize))
 
 
 def compute_count2_table(candidates, edges, label_edges, cell_edges, nodes=None, pimax=40., ells=None, alpha_c=(0.,), alpha_s=(1.,), known_counts=None, seed=42, nthreads=None):
@@ -273,6 +276,7 @@ def compute_count2_table(candidates, edges, label_edges, cell_edges, nodes=None,
     -------
     table : Count2Table
     """
+    from cucount.numpy import Particles
     edges = np.asarray(edges)
     if ells is not None: pimax, ells = None, np.asarray(ells)
     if edges[0] <= 0.: raise ValueError('edges must exclude 0: the table does not separate the pairs of a candidate with itself')
@@ -357,11 +361,11 @@ def compute_count2_table(candidates, edges, label_edges, cell_edges, nodes=None,
 
     def count(kinds, positions):
         # Pairs of different halos for each pair of labels, and pairs of a same halo for each cell of the second candidate
-        catalogs = [(position, kinds_candidates[kind].weights, kind_labels[kind]) for position, kind in zip(positions, kinds)]
+        particles = [Particles(position, weights=kinds_candidates[kind].weights, splits=kind_labels[kind]) for position, kind in zip(positions, kinds)]
         kind1, kind2, shape = kinds[0], kinds[-1], (label_sizes[kinds[0]], label_sizes[kinds[-1]], nbins, nells)
-        counts = _compute_count2(catalogs, edges, pimax, ells, candidates.boxsize, nlabels=max(label_sizes), nthreads=nthreads)
+        counts = _compute_count2(*particles, edges=edges, pimax=pimax, ells=ells, boxsize=candidates.boxsize, nlabels=max(label_sizes), nthreads=nthreads)
         # The pairs of a centre and a particle are counted in both orders, as the others
-        counts = counts[:shape[0], :shape[1]].reshape(shape) * len(catalogs)
+        counts = counts[:shape[0], :shape[1]].reshape(shape) * len(kinds)
         same_halo_counts, removed, lock = np.zeros((ncells * nbins, nells)), np.zeros((np.prod(shape[:3]), nells)), threading.Lock()
 
         def add_same_halo_pairs(block):

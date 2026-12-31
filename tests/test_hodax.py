@@ -1,4 +1,4 @@
-"""Tables of pair and triplet counts against sums over all the candidates of toy boxes."""
+"""Tables of pair and triplet counts, drawn galaxies and measurements of a survey, against sums over all the particles of toy boxes."""
 
 import dataclasses
 
@@ -9,8 +9,9 @@ from scipy import special
 
 jax.config.update('jax_enable_x64', True)
 
-from hodax import (Candidates, Occupation, compute_count2_table, compute_count3_table, compute_particle3_correlation, compute_particle2_correlation, high_mass_quenched, compute_correlation3,
-                   compute_correlation2, compute_density, Count2Table, Count3Table, zheng07)
+from cucount.numpy import Particles
+from hodax import (Candidates, Count2Table, Count3Table, Occupation, compute_box_particle2_correlation, compute_box_particle3_correlation, compute_correlation2, compute_correlation3,
+                   compute_count2_table, compute_count3_table, compute_density, compute_particle2_correlation, draw_galaxies, high_mass_quenched, zheng07)
 
 
 def get_candidates(nhalos=400, boxsize=60., max_nparticles=12, radius=0.5, dispersion=3., rates=(0.5, 1.), masses=(12., 12.5, 13., 13.5), seed=42):
@@ -196,7 +197,7 @@ def test_nodes():
         probabilities = candidates.weights * np.where(candidates.is_satellite, nsat, ncen)
         # The random choice of the nodes leaves some noise
         np.testing.assert_allclose(compute_density(table, {'curvature': curvature}, occupation), probabilities.sum() / candidates.boxsize**3, rtol=5e-3)
-        expected = compute_particle2_correlation(candidates, probabilities, edges, pimax=20.) + 40.
+        expected = compute_box_particle2_correlation(Particles(candidates.positions, probabilities), edges=edges, boxsize=candidates.boxsize, pimax=20.) + 40.
         np.testing.assert_allclose(compute_correlation2(table, {'curvature': curvature}, occupation) + 40., expected, rtol=0.03)
     with pytest.raises(ValueError): compute_count2_table(candidates, edges, mass_edges, mass_edges, nodes={'fenv': [-0.5, 0., 0.3]}, pimax=20.)
 
@@ -216,6 +217,88 @@ def test_candidates():
     for is_satellite in [False, True]:
         np.testing.assert_allclose(*[values.weights[values.is_satellite == is_satellite].sum() for values in [thinned, candidates]], rtol=0.15)
     assert len(candidates.concatenate(candidates[is_centre]).positions) == candidates.size + is_centre.sum()
+
+
+@pytest.mark.parametrize('statistic', [dict(pimax=15.), dict(ells=(0, 2))])
+def test_box_particle2_correlation(statistic):
+    """Direct counts of one sample and of two, for candidates that are independent."""
+    candidates, edges = get_candidates(rates=(1.,)), np.geomspace(0.1, 12., 7)
+    occupations = {name: occupy_lrg({'amplitude': amplitude}, candidates.logmass, {}) for name, amplitude in {'LRG': 0.2, 'QSO': 0.1}.items()}
+    particles = {name: Particles(candidates.positions, candidates.weights * np.where(candidates.is_satellite, occupation.nsat, occupation.ncen)) for name, occupation in occupations.items()}
+    for names in [('LRG', 'LRG'), ('LRG', 'QSO')]:
+        correlation = compute_box_particle2_correlation(*[particles[name] for name in dict.fromkeys(names)], edges=edges, boxsize=candidates.boxsize, **statistic)
+        np.testing.assert_allclose(correlation, sum_pairs(candidates, candidates.positions, occupations, names, edges, **statistic), rtol=1e-9)
+
+
+def test_draw_galaxies():
+    """Mean numbers of galaxies and of pairs of drawn catalogues, against the predictions."""
+    candidates, edges, pimax, mass_edges = get_candidates(rates=(1.,)), np.geomspace(0.5, 12., 4), 15., {'logmass': np.arange(11.75, 14., 0.5)}
+
+    def occupy_elg_faint(params, logmass, properties):
+        # The probabilities do not exceed 1, even in the halos with one particle
+        return Occupation(params['amplitude'] * (14.5 - logmass), 0.2 * (logmass - 11.8), 0.55 * (logmass - 11.8), {'LRG': 0.05 * (logmass - 11.8)})
+
+    params, occupation = {'LRG': {'amplitude': 0.2}, 'ELG': {'amplitude': 0.1}}, {'LRG': occupy_lrg, 'ELG': occupy_elg_faint}
+    table = compute_count2_table(candidates, edges, mass_edges, mass_edges, pimax=pimax)
+    densities, correlations = compute_density(table, params, occupation), compute_correlation2(table, params, occupation)
+    maximum = {'ELG': 0.7 * float(densities['ELG'])}
+    size = {name: min(float(density), maximum.get(name, np.inf)) * candidates.boxsize**3 for name, density in densities.items()}
+    numbers, npairs = [], []
+    # The counts are short: one thread is faster than many
+    for seed in range(600):
+        galaxies = draw_galaxies(candidates, params, occupation, density=maximum, seed=seed)
+        centrals = np.concatenate([sample.halo_id[~sample.is_satellite] for sample in galaxies.values()])
+        assert len(np.unique(centrals)) == len(centrals), 'a halo has two central galaxies'
+        numbers.append([sample.size for sample in galaxies.values()])
+        particles, pairs = {name: Particles(sample.positions) for name, sample in galaxies.items()}, []
+        for names in correlations:
+            correlation = compute_box_particle2_correlation(*[particles[name] for name in dict.fromkeys(names)], edges=edges, boxsize=candidates.boxsize, pimax=pimax, nthreads=1)
+            pairs.append((correlation + 2. * pimax) * particles[names[0]].size * particles[names[1]].size)
+        npairs.append(pairs)
+    expected = [(correlation + 2. * pimax) * size[name1] * size[name2] for (name1, name2), correlation in correlations.items()]
+    for values, mean in [(np.array(numbers), list(size.values())), (np.array(npairs), np.array(expected))]:
+        assert np.all(np.abs(values.mean(axis=0) - mean) < 4. * values.std(axis=0) / len(values)**0.5)
+
+    # One tracer, with satellites only around its own central galaxies, and velocity biases
+    params = {'logM_cut': 12.5, 'sigma': 0.3, 'gamma': 1., 'p_max': 0.3, 'Q': 100., 'logM1': 30., 'logM1_EE': 13., 'alpha': 0.8, 'kappa': 0.5}
+    galaxies = [draw_galaxies(candidates, params | biases, high_mass_quenched) for biases in [{}, {'alpha_c': 0.3, 'alpha_s': 1.4}]]
+    assert galaxies[0].is_satellite.any() and np.isin(galaxies[0].halo_id, galaxies[0].halo_id[~galaxies[0].is_satellite]).all()
+    np.testing.assert_allclose(galaxies[1].positions, galaxies[0].get_positions(alpha_c=0.3, alpha_s=1.4))
+
+
+@pytest.mark.parametrize('pimax', [10., None])
+@pytest.mark.parametrize('ntracers', [1, 2])
+def test_particle2_correlation(pimax, ntracers):
+    """Pairs of a survey, against a sum over all the pairs, and jackknife regions."""
+    pytest.importorskip('sklearn')
+    from cucount.utils import KMeansSubsampler
+    rng, edges, samples = np.random.default_rng(42), np.array([0.5, 1.5, 6., 12.]), []
+    for size in [300, 200][:ntracers]:
+        samples.append({name: Particles(rng.uniform(0., 60., (size * factor, 3)) + [0., 100., 400.], rng.uniform(0.5, 1.5, size * factor)) for name, factor in {'data': 1, 'randoms': 5}.items()})
+
+    def sum_pairs_survey(sample1, sample2):
+        separation, midpoint = sample2.positions - sample1.positions[:, None], sample2.positions + sample1.positions[:, None]
+        pi, distance = np.sum(separation * midpoint, axis=-1) / np.sqrt(np.sum(midpoint**2, axis=-1)), np.sqrt(np.sum(separation**2, axis=-1))
+        if pimax is None: coordinates, bins = (distance, pi / np.where(distance > 0., distance, 1.)), (edges, np.linspace(-1., 1., 201))
+        else: coordinates, bins = (np.sqrt(np.maximum(distance**2 - pi**2, 0.)), pi), (edges, np.linspace(-pimax, pimax, 21))
+        weights = sample1.get('weights')[0][:, None] * sample2.get('weights')[0]
+        return np.histogram2d(*[np.ravel(coordinate) for coordinate in coordinates], bins=bins, weights=np.ravel(weights))[0]
+
+    options = {'mode': 'cartesian', 'nside': None, 'nsplits': 4}
+    correlation = compute_particle2_correlation(*samples, edges=edges, pimax=pimax, jackknife=options, nthreads=1)
+    subsampler = KMeansSubsampler(Particles.concatenate([sample['data'] for sample in samples]), nsplits=4, random_state=42)
+    first, second = samples[0], samples[-1]
+    for name, pair in {'DD': (first['data'], second['data']), 'DR': (first['data'], second['randoms']), 'RD': (first['randoms'], second['data']), 'RR': (first['randoms'], second['randoms'])}.items():
+        counts = correlation.get(name)
+        np.testing.assert_allclose(counts.values('counts'), sum_pairs_survey(*pair), rtol=1e-10, atol=1e-10)
+        # Without a region
+        others = [sample[subsampler.label(sample) != 1] for sample in pair]
+        np.testing.assert_allclose(counts.realization(1, correction=None).values('counts'), sum_pairs_survey(*others), rtol=1e-10, atol=1e-10)
+    # The same without errors
+    projection = dict(mode='poles', ells=(0, 2)) if pimax is None else dict(mode='wp')
+    observable, covariance = correlation.project(**projection, kw_covariance={})
+    np.testing.assert_allclose(observable.value(), compute_particle2_correlation(*samples, edges=edges, pimax=pimax, nthreads=1).project(**projection).value())
+    assert covariance.value().shape == (observable.size,) * 2
 
 
 def test_correlation3(tmp_path):
@@ -251,7 +334,7 @@ def test_correlation3(tmp_path):
     expected[0] -= np.outer(excess, nuniform) + np.outer(nuniform, excess)
     expected /= np.outer(nuniform, nuniform)
 
-    direct = compute_particle3_correlation(candidates, probabilities, edges, ells=ells, grid_size=grid_size)
+    direct = compute_box_particle3_correlation(Particles(candidates.positions, probabilities), edges, candidates.boxsize, ells=ells, grid_size=grid_size)
     np.testing.assert_allclose(direct, expected, atol=1e-10 * np.abs(expected).max())
     # The masses are on the nodes: the table is exact
     table = compute_count3_table(candidates, edges, [12., 12.5, 13., 13.5], [12., 13., 13.5], np.arange(11.95, 13.7, 0.1), ells=ells, grid_size=grid_size)

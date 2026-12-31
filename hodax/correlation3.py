@@ -182,20 +182,21 @@ def _compute_count3(positions, weights, edges, ells, boxsize, labels=None, nlabe
     return pairs, triplets
 
 
-def compute_particle3_correlation(candidates, probabilities, edges, ells=(0, 1, 2, 3, 4), grid_size=64, nthreads=None):
+def compute_box_particle3_correlation(particles, edges, boxsize, ells=(0, 1, 2, 3, 4), grid_size=64, nthreads=None):
     """
-    Expected three-point correlation function, from one count of the candidate triplets weighted by their probabilities.
+    Three-point correlation function of particles in a periodic box, from one count of their triplets.
 
-    All the candidates are assumed to be independent, also within a halo, which excludes conformity. With probabilities equal to 1, this is
-    the three-point correlation function of a galaxy catalogue.
+    The particles are galaxies, or candidates weighted by their probability to host a galaxy. The latter give the expected three-point correlation function
+    if all the candidates are independent, also within a halo, which excludes conformity.
 
     Parameters
     ----------
-    candidates : Candidates
-    probabilities : array of shape (size,)
-        Probability that each candidate hosts a galaxy.
+    particles : cucount.numpy.Particles
+        Positions in [0, boxsize), in Mpc/h, and weights.
     edges : array
         Edges of the bins in s12 and s13, in Mpc/h. They exclude 0.
+    boxsize : float
+        Side of the box, in Mpc/h.
     ells : list of int, default=(0, 1, 2, 3, 4)
         Orders of the multipoles.
     grid_size : int, default=64
@@ -208,10 +209,12 @@ def compute_particle3_correlation(candidates, probabilities, edges, ells=(0, 1, 
     zeta : array of shape (nells, nbins, nbins)
         Coefficients of the connected three-point function on the Legendre polynomials of the angle between s12 and s13.
     """
-    edges = np.asarray(edges)
-    selected = probabilities > 0.
-    pairs, triplets = _compute_count3(candidates.positions[selected], probabilities[selected], edges, ells, candidates.boxsize, grid_size=grid_size, nthreads=nthreads)
-    return np.asarray(_count3_to_correlation(probabilities.sum(), pairs[0, 0], triplets[0, 0, 0], pairs[1, 0], triplets[1, 0, 0], edges, ells, candidates.boxsize))
+    from cucount.numpy import WeightAttrs
+    edges, weights = np.asarray(edges), WeightAttrs()(particles)
+    # Many candidates have a null probability
+    selected = weights != 0.
+    pairs, triplets = _compute_count3(particles.positions[selected], weights[selected], edges, ells, boxsize, grid_size=grid_size, nthreads=nthreads)
+    return np.asarray(_count3_to_correlation(weights.sum(), pairs[0, 0], triplets[0, 0, 0], pairs[1, 0], triplets[1, 0, 0], edges, ells, boxsize))
 
 
 def compute_count3_table(candidates, edges, central_nodes, satellite_nodes, cell_edges, ells=(0, 1, 2, 3, 4), grid_size=64, seed=42, nthreads=None):

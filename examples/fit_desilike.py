@@ -2,7 +2,8 @@
 Fit of a halo occupation distribution with desilike, on mock data in a toy simulation box.
 
 hodax predicts the projected correlation function and the density of the galaxies. desilike has the priors, the likelihood and the sampler.
-The halos of the toy box are random points, with particles around them. For a simulation, replace them by the output of hodax.read_abacushod_candidates.
+The halos of the toy box are random points, with particles around them (toy.py). For a simulation, replace them by the output of hodax.read_abacushod_candidates.
+For the measurements of a survey and their covariance matrix, see compute_covariance.py.
 
 Usage:
     python fit_desilike.py
@@ -18,39 +19,8 @@ from desilike import Parameter, Posterior, Variable, build
 from desilike.base import Calculator, GaussianLikelihood
 from desilike.samplers import Emcee, Sampler
 
-from hodax import Candidates, compute_count2_table, compute_correlation2, compute_density, zheng07
-
-
-def get_toy_candidates(nhalos=20000, boxsize=200., seed=42):
-    """
-    Centres of random halos, and their particles.
-
-    Parameters
-    ----------
-    nhalos : int, default=20000
-        Number of halos.
-    boxsize : float, default=200.
-        Side of the box, in Mpc/h.
-    seed : int, default=42
-        Seed of the random numbers.
-
-    Returns
-    -------
-    candidates : Candidates
-    """
-    rng = np.random.default_rng(seed)
-    logmass = 12. + rng.exponential(0.4, nhalos)
-    nparticles = rng.poisson(5. * 10**(0.5 * (logmass - 12.)))
-    # The centres come first, then the particles of each halo
-    halo = np.concatenate([np.arange(nhalos), np.repeat(np.arange(nhalos), nparticles)])
-    is_satellite = np.arange(len(halo)) >= nhalos
-    positions = rng.uniform(0., boxsize, (nhalos, 3))[halo] + is_satellite[:, None] * rng.normal(0., 0.3, (len(halo), 3))
-    # All the halos and one velocity dispersion of 3 Mpc/h along the line of sight
-    velocity_displacements = rng.normal(0., 3., len(halo))
-    positions[:, 2] += is_satellite * velocity_displacements
-    return Candidates(positions=positions % boxsize, velocity_displacements=velocity_displacements, is_satellite=is_satellite,
-                      weights=np.where(is_satellite, 1. / np.maximum(nparticles[halo], 1), 1.), logmass=logmass[halo], properties={},
-                      halo_id=halo, halo_weights=np.ones(len(halo)), boxsize=boxsize)
+from hodax import compute_count2_table, compute_correlation2, compute_density, zheng07
+from toy import get_toy_candidates
 
 
 class HODTracerCorrelation2(Calculator):

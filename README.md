@@ -2,12 +2,12 @@
 
 Galaxy clustering from halo occupation distributions (HOD), in JAX. From a simulation box and HOD parameters, it calculates the projected correlation function, the multipoles, the three-point function and the density of galaxies.
 
-- **No sampling noise.** hodax draws no galaxy. It calculates the mean over all the galaxy catalogues that the HOD allows.
+- **No sampling noise.** The predictions do not draw galaxies. They are the mean over all the galaxy catalogues that the HOD allows.
 - **Fast.** The halos and their particles are counted once, with [cucount](https://github.com/adematti/cucount). A prediction is then a sum over a table, and takes 1 to 10 ms.
 - **Differentiable.** Predictions are smooth functions of all the parameters, velocity and assembly biases included.
 - **Several tracers.** LRGs, ELGs and QSOs share the halos of one table, which gives their cross-correlations too. The satellites of a halo may depend on its central galaxy (conformity).
 
-hodax is the model only. The priors, the likelihood and the samplers are those of the inference code of your choice, for example [desilike](https://github.com/cosmodesi/desilike/tree/refactor-jax) (see [below](#fits)).
+hodax also measures the same correlation functions in a survey, and draws galaxies for their covariance matrix (see [below](#measurements-and-covariance-matrix)). The priors, the likelihood and the samplers are those of the inference code of your choice, for example [desilike](https://github.com/cosmodesi/desilike/tree/refactor-jax) (see [below](#fits)).
 
 ## Installation
 
@@ -15,7 +15,7 @@ hodax is the model only. The priors, the likelihood and the samplers are those o
 pip install git+https://github.com/adematti/hodax
 ```
 
-This also installs [cucount](https://github.com/adematti/cucount), which needs a C++ compiler, and [lsstypes](https://github.com/adematti/lsstypes). Counts run on the CPU, and predictions on the CPU or the GPU.
+This also installs [cucount](https://github.com/adematti/cucount), which needs a C++ compiler, and [lsstypes](https://github.com/adematti/lsstypes). Counts run on the CPU, and predictions on the CPU or the GPU. The jackknife errors of the measurements need two more packages: `pip install "hodax[data] @ git+https://github.com/adematti/hodax"`.
 
 ## Quick start
 
@@ -102,6 +102,44 @@ table = compute_count3_table(candidates[candidates.logmass > 12.], edges=np.geom
 zeta = compute_correlation3(table, params, zheng07)  # of shape (nells, nbins, nbins)
 ```
 
+## Measurements and covariance matrix
+
+`compute_particle2_correlation` measures the correlation function of a survey, from its galaxies and random points. The output is an [lsstypes](https://github.com/adematti/lsstypes) object, which gives the statistics that hodax predicts, and their jackknife errors:
+
+```python
+from cucount.numpy import Particles
+from hodax import compute_particle2_correlation
+
+data, randoms = Particles(data_positions, data_weights), Particles(randoms_positions, randoms_weights)  # Cartesian positions in Mpc/h
+correlation = compute_particle2_correlation({'data': data, 'randoms': randoms}, edges=np.geomspace(0.1, 30., 13), pimax=40., jackknife={'nsplits': 100})
+wp, covariance = correlation.project(mode='wp', kw_covariance={})
+```
+
+Use many random points for the smallest separations: with N random pairs in a bin of pi, the correlation function is too large by 1 / N. With `pimax=None`, `correlation.project(mode='poles', ells=(0, 2))` returns the multipoles. With the galaxies and random points of a second tracer, the output is the cross-correlation function. `wattrs` gives the weights of the pairs of galaxies that correct for fibre collisions.
+
+`draw_galaxies` draws a catalogue from a HOD, with the parameters and the occupation of the predictions. `compute_box_particle2_correlation` measures its correlation function:
+
+```python
+from hodax import compute_box_particle2_correlation, draw_galaxies
+
+galaxies = draw_galaxies(candidates, {'LRG': params_lrg, 'ELG': params_elg}, {'LRG': zheng07, 'ELG': high_mass_quenched}, density={'ELG': 5e-4}, seed=42)
+particles = {tracer: Particles(sample.positions) for tracer, sample in galaxies.items()}
+cross = compute_box_particle2_correlation(particles['LRG'], particles['ELG'], edges=np.geomspace(0.1, 30., 13), boxsize=candidates.boxsize, pimax=40.)
+```
+
+[examples/compute_covariance.py](examples/compute_covariance.py) combines them into the data vector and the covariance matrix of two tracers and their cross-correlation, for a toy survey. It takes less than three minutes on 4 CPU cores. The errors come from the jackknife, their correlations from galaxies drawn in small boxes, and the noise of the simulation is added. The method is explained in [doc/method.md](doc/method.md#covariance-matrix).
+
+The result is a covariance matrix of lsstypes, with the bins and the labels of the data. Parts of it are selected together with the data:
+
+```python
+import lsstypes
+
+covariance = lsstypes.read('covariance.h5')
+lrg = covariance.at.observable.get(fields='LRGxLRG')  # wp and multipoles of one tracer
+large = covariance.at.observable.at(statistics='wp').select(rp=(1., 20.))  # wp of all the tracers above 1 Mpc/h, everything for the multipoles
+data, errors = large.observable.value(), large.std()
+```
+
 ## Fits
 
 [examples/fit_desilike.py](examples/fit_desilike.py) fits an HOD with desilike (branch `refactor-jax`), in two short classes: a calculator, which calls hodax, and a Gaussian likelihood of the correlation function and the density. It needs no data, and takes about a minute on 4 CPU cores.
@@ -129,14 +167,15 @@ The predictions were compared with the mean of 200 AbacusHOD catalogues, in a bo
 ## Limitations
 
 - Cross-correlations need a table with one value of each velocity bias, common to all the tracers.
+- Drawn catalogues have too many pairs of galaxies of a same halo where the halos are not completely sampled, as those of AbacusHOD.
 - The three-point function has no conformity, no velocity bias, no assembly bias and no dependence on the line of sight. It needs halos that are completely sampled.
 
 ## Documentation
 
-- [doc/method.md](doc/method.md) explains the calculation, the choice of the bins, the changes of the candidates, the format of the tables and the computing time.
+- [doc/method.md](doc/method.md) explains the calculation, the choice of the bins, the changes of the candidates, the covariance matrix, the format of the tables and the computing time.
 - The docstrings describe all the arguments.
 
-Names follow those of [desi-clustering](https://github.com/cosmodesi/desi-clustering) and cucount. The number is the order of the statistic: `count2` are pairs and `count3` triplets, `correlation2` and `correlation3` are the two- and three-point functions. `compute_particle2_correlation` counts weighted particles directly, and `compute_correlation2` uses a table.
+Names follow those of [desi-clustering](https://github.com/cosmodesi/desi-clustering) and cucount. The number is the order of the statistic: `count2` are pairs and `count3` triplets, `correlation2` and `correlation3` are the two- and three-point functions. `compute_particle2_correlation` counts the particles of a survey, `compute_box_particle2_correlation` those of a periodic box, and `compute_correlation2` uses a table.
 
 ## Credits
 

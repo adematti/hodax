@@ -21,8 +21,9 @@ urls = {Repository = "https://github.com/adematti/hodax"}
 classifiers = ["Programming Language :: Python :: 3", "License :: OSI Approved :: BSD License"]
 
 [project.optional-dependencies]
-examples = ["desilike @ git+https://github.com/cosmodesi/desilike@refactor-jax", "emcee"]
-tests = ["pytest"]
+data = ["scikit-learn", "healpy"]
+examples = ["scikit-learn", "healpy", "desilike @ git+https://github.com/cosmodesi/desilike@refactor-jax", "emcee"]
+tests = ["pytest", "scikit-learn"]
 
 [tool.setuptools]
 packages = ["hodax"]
