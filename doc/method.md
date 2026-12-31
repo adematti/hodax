@@ -89,6 +89,14 @@ A joint fit has many elements: several statistics of several tracers and their c
 - The correlations R are those of the measurements in many small boxes. `draw_galaxies` populates all the tracers in the same halos, with one central galaxy at most per halo.
 - The noise of the simulation N comes from its finite volume. It is the covariance of the expected correlation functions of the small boxes, divided by the ratio of the volumes.
 
+The galaxies of the boxes must have the noise of the data. A survey misses galaxies, and the weights of the observed ones replace them in the mean, but not in the noise. The boxes have the noise of the data at the effective density, the inverse of the shot noise of the power spectrum:
+
+    n_eff = A / sum(w^2)
+
+where w are the weights of the galaxies, and A is the normalization of the power spectrum, the integral of the squared weighted density. `compute_effective_density` calculates A from the galaxies and the random points in cells of 10 Mpc/h, with [jaxpower](https://github.com/adematti/jax-power). It needs no volume, which is difficult to define: the volume between the small holes of the mask is lower than the one that includes them. For equal weights, n_eff is the density of the observed galaxies.
+
+At the density corrected for incompleteness instead, the boxes have too little noise, and their elements are too strongly correlated. For a check, compare the errors of the jackknife with those of the boxes at the smallest separations, scaled to the volume of the survey, (sum(w))^2 / A.
+
 The inverse is multiplied by (n - p - 2) / (n - 1), for n boxes and p elements ([Hartlap et al. 2007](https://arxiv.org/abs/astro-ph/0608064)).
 
 This assumes that everything in the errors of the data has the correlations of the boxes. If a survey has a noise that they do not have, for example because its completeness varies on the sky, its share of the errors has other correlations. Compare the correlations of the jackknife with R before the fit.

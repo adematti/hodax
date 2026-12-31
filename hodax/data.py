@@ -65,3 +65,35 @@ def compute_particle2_correlation(*data_randoms, edges, pimax=40., jackknife=Non
     data = [particles.clone(weights=wattrs(particles)) for particles in data]
     counts |= {name: count2(*particles, **kwargs)['weight'] for name, particles in {'DR': (data[0], randoms[-1]), 'RD': (randoms[0], data[-1]), 'RR': randoms}.items()}
     return (Count2Correlation if jackknife is None else Count2JackknifeCorrelation)(estimator='landyszalay', **counts)
+
+
+def compute_effective_density(data_randoms, cellsize=10.):
+    """
+    Density of galaxies of equal weights with the shot noise of those of a survey: the inverse of the shot noise of the power spectrum.
+
+    It is lower than the density corrected for incompleteness: the weights of the observed galaxies stand for the missing ones, but do not reduce the noise. Galaxies drawn in simulation boxes
+    at this density, e.g. by :func:`draw_galaxies`, have the noise of the data.
+
+    Parameters
+    ----------
+    data_randoms : dict
+        'data' and 'randoms', as :class:`cucount.numpy.Particles`, with Cartesian positions in Mpc/h, and the same weights as in :func:`compute_particle2_correlation`.
+    cellsize : float, default=10.
+        Size of the cells where the density is calculated, in Mpc/h.
+
+    Returns
+    -------
+    density : float
+        Effective density, in (h/Mpc)^3.
+
+    Notes
+    -----
+    It is the normalization of the power spectrum over sum(w^2), for the weights w of the galaxies. The normalization is the integral of the squared weighted density, from the galaxies and the random
+    points: no volume is needed. The shot noise of the random points is not included. The calculation is the one of jaxpower, which needs double precision ('jax_enable_x64').
+    """
+    from cucount.numpy import WeightAttrs
+    from jaxpower import FKPField, ParticleField, compute_fkp2_normalization, compute_fkp2_shotnoise
+    from jaxpower.mesh import get_mesh_attrs
+    mattrs = get_mesh_attrs(*[data_randoms[name].positions for name in ['data', 'randoms']], cellsize=cellsize, boxpad=1.05)
+    data, randoms = [ParticleField(data_randoms[name].positions, WeightAttrs()(data_randoms[name]), attrs=mattrs) for name in ['data', 'randoms']]
+    return float(compute_fkp2_normalization(FKPField(data, randoms), cellsize=cellsize) / compute_fkp2_shotnoise(data))

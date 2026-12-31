@@ -4,11 +4,11 @@ Correlation functions of two tracers in a survey, and their covariance matrix fo
 The data vector is the projected correlation function and the multipoles of each tracer, and the projected cross-correlation function. Its covariance matrix has three pieces:
 
 - the errors of the data come from the jackknife regions of the survey. They include all the properties of the data, but there are too few regions for a covariance matrix;
-- the correlations between the elements come from galaxies drawn in many small simulation boxes, with all the tracers in the same halos;
+- the correlations between the elements come from galaxies drawn in many small simulation boxes, with all the tracers in the same halos, at the effective density of the observed galaxies;
 - the noise of the predictions, which come from one simulation of finite volume, is the covariance of the predictions in the small boxes, divided by the ratio of the volumes.
 
-The survey, the simulation and the small boxes are toy ones, made of random halos (toy.py). For real ones, replace the survey by its catalogues of galaxies and random points, and the boxes by
-the output of hodax.read_abacushod_candidates. The small boxes need parameters close to those of the data: fit each tracer alone first.
+The survey, the simulation and the small boxes are toy ones, made of random halos (toy.py). For real ones, replace the survey by its catalogues of galaxies and random points, and the simulation by
+the output of hodax.read_abacushod_candidates. draw_small_boxes.py does the part of the small boxes. They need parameters close to those of the data: fit each tracer alone first.
 
 Usage:
     python compute_covariance.py --output covariance.h5
@@ -24,7 +24,8 @@ jax.config.update('jax_enable_x64', True)
 import lsstypes
 from cucount.numpy import Particles
 
-from hodax import compute_box_particle2_correlation, compute_correlation2, compute_count2_table, compute_particle2_correlation, draw_galaxies, high_mass_quenched, zheng07
+from draw_small_boxes import measure_box
+from hodax import compute_correlation2, compute_count2_table, compute_effective_density, compute_particle2_correlation, draw_galaxies, high_mass_quenched, zheng07
 from toy import get_toy_candidates
 
 occupation = {'LRG': zheng07, 'ELG': high_mass_quenched}
@@ -40,6 +41,8 @@ elements = [(names, statistic) for names in fields for statistic in statistics i
 def get_toy_survey(boxsize=400., distance=2000., nrandoms=600000, seed=1):
     """
     Galaxies and random points of a toy survey, which is a box seen from a distance.
+
+    One half of the survey has few of the galaxies, 40%, and the other half 90%. The weights are the inverse of these fractions.
 
     Parameters
     ----------
@@ -67,30 +70,10 @@ def get_toy_survey(boxsize=400., distance=2000., nrandoms=600000, seed=1):
         displacements = sample.velocity_displacements * sample.is_satellite
         positions = sample.positions - displacements[:, None] * np.array([0., 0., 1.]) - origin
         positions += displacements[:, None] * positions / np.sqrt(np.sum(positions**2, axis=-1, keepdims=True))
-        survey[tracer] = {'data': Particles(positions), 'randoms': randoms}
+        completeness = np.where(positions[:, 0] < 0., 0.4, 0.9)
+        observed = rng.uniform(size=len(positions)) < completeness
+        survey[tracer] = {'data': Particles(positions[observed], 1. / completeness[observed]), 'randoms': randoms}
     return survey
-
-
-def compute_box_vector(particles, boxsize, nthreads=None):
-    """
-    Data vector of a box.
-
-    Parameters
-    ----------
-    particles : dict
-        Galaxies of each tracer, or candidates weighted by their probability to host one, as :class:`cucount.numpy.Particles`.
-    boxsize : float
-        Side of the box, in Mpc/h.
-    nthreads : int, optional
-        Number of threads.
-
-    Returns
-    -------
-    vector : array
-        Correlation functions, in the order of the data vector.
-    """
-    return np.concatenate([compute_box_particle2_correlation(*[particles[name] for name in dict.fromkeys(names)], boxsize=boxsize, nthreads=nthreads, **statistics[statistic]).ravel()
-                           for names, statistic in elements])
 
 
 if __name__ == '__main__':
@@ -104,7 +87,8 @@ if __name__ == '__main__':
     args = parser.parse_args()
 
     # Data vector, and its jackknife errors
-    survey, projected, jackknife = get_toy_survey(), [], []
+    survey_boxsize = 400.
+    survey, projected, jackknife = get_toy_survey(boxsize=survey_boxsize), [], []
     for names, statistic in elements:
         kwargs = dict(statistics[statistic])
         ells = kwargs.pop('ells', None)
@@ -114,13 +98,15 @@ if __name__ == '__main__':
         jackknife.append(covariance)
     data = lsstypes.ObservableTree(projected, fields=['x'.join(names) for names, _ in elements], statistics=[statistic for _, statistic in elements])
     errors = np.concatenate([covariance.std() for covariance in jackknife])
+    # The survey misses galaxies: this density gives its noise to the small boxes
+    density = {tracer: compute_effective_density(sample) for tracer, sample in survey.items()}
 
-    # Drawn galaxies, and expected correlation functions, in small boxes, with the bins and labels of the data
+    # Drawn galaxies, and expected correlation functions, in small boxes
     drawn, expected, boxsize = [], [], 200.
     for seed in range(args.nboxes):
         candidates = get_toy_candidates(boxsize=boxsize, seed=100 + seed)
-        galaxies = draw_galaxies(candidates, params, occupation, seed=seed)
-        drawn.append(data.clone(value=compute_box_vector({name: Particles(sample.positions) for name, sample in galaxies.items()}, boxsize, nthreads=args.nthreads)))
+        galaxies = draw_galaxies(candidates, params, occupation, density=density, seed=seed)
+        drawn.append(measure_box({name: Particles(sample.positions) for name, sample in galaxies.items()}, statistics, boxsize, nthreads=args.nthreads))
         if seed >= args.nboxes_noise: continue
         particles, uniform, min_probability = {}, np.random.default_rng(seed).uniform(size=candidates.size), 0.1
         for name in occupation:
@@ -129,7 +115,7 @@ if __name__ == '__main__':
             # Most candidates are improbable: a part of them, with larger weights, has the same expected pairs and is much faster
             kept = uniform * min_probability < probabilities
             particles[name] = Particles(candidates.positions[kept], np.maximum(probabilities[kept], min_probability))
-        expected.append(data.clone(value=compute_box_vector(particles, boxsize, nthreads=args.nthreads)))
+        expected.append(measure_box(particles, statistics, boxsize, nthreads=args.nthreads))
     drawn, expected = lsstypes.cov(drawn), lsstypes.cov(expected)
 
     # Simulation of the predictions, and its pair counts
@@ -145,6 +131,5 @@ if __name__ == '__main__':
 
     prediction = np.concatenate([np.ravel(compute_correlation2(tables[statistic], params, occupation, fields=[names])[names]) for names, statistic in elements])
     difference = data.value() - prediction
-    volume_ratio = (survey['LRG']['data'].positions.max(axis=0) - survey['LRG']['data'].positions.min(axis=0)).prod() / boxsize**3
-    print(f'errors of the jackknife / errors of the small boxes scaled to the volume of the survey: {np.mean(errors / drawn.std()) * volume_ratio**0.5:.2f} on average')
+    print(f'errors of the jackknife / errors of the small boxes scaled to the volume of the survey: {np.mean(errors / drawn.std()) * (survey_boxsize / boxsize)**1.5:.2f} on average')
     print(f'chi2 = {difference @ precision @ difference:.1f} for {data.size} elements, at the parameters of the toy survey')

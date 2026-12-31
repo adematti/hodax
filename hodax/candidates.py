@@ -325,10 +325,10 @@ def draw_galaxies(candidates, params, occupation, density=None, seed=42):
         # Mean number of satellites with a central galaxy of the same tracer or of another one, if it changes this number
         with_central = {name: value for name, value in (mean.nsat_others or {}).items() if name in occupation} | {tracer: mean.nsat_conformity}
         nsat_with_central[tracer] = {name: np.asarray(value) for name, value in with_central.items() if value is not None}
-        # Mean number of centrals of each halo, and probability to draw one
+        # Probability to draw a central galaxy in each halo, which is 1 at most, and the corresponding mean number of centrals
         ncen[tracer], probabilities[tracer] = np.zeros(len(halo_ids)), np.zeros(len(halo_ids))
-        ncen[tracer][halos[tracer][is_centre]] = np.asarray(mean.ncen)[is_centre]
-        probabilities[tracer][halos[tracer][is_centre]] = (np.asarray(mean.ncen) * tracer_candidates.weights)[is_centre]
+        probability = np.minimum(np.asarray(mean.ncen) * tracer_candidates.weights, 1.)
+        probabilities[tracer][halos[tracer][is_centre]], ncen[tracer][halos[tracer][is_centre]] = probability[is_centre], (probability / tracer_candidates.weights)[is_centre]
 
     # Fraction of the galaxies that are kept. They are removed after the draw if satellites depend on the central galaxies, which matter even if they are removed.
     # Otherwise, they are removed before, so as not to take the place of another tracer

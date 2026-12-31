@@ -15,7 +15,7 @@ hodax also measures the same correlation functions in a survey, and draws galaxi
 pip install git+https://github.com/adematti/hodax
 ```
 
-This also installs [cucount](https://github.com/adematti/cucount), which needs a C++ compiler, and [lsstypes](https://github.com/adematti/lsstypes). Counts run on the CPU, and predictions on the CPU or the GPU. The jackknife errors of the measurements need two more packages: `pip install "hodax[data] @ git+https://github.com/adematti/hodax"`.
+This also installs [cucount](https://github.com/adematti/cucount), which needs a C++ compiler, and [lsstypes](https://github.com/adematti/lsstypes). Counts run on the CPU, and predictions on the CPU or the GPU. The jackknife errors and the shot noise of the measurements need more packages: `pip install "hodax[data] @ git+https://github.com/adematti/hodax"`.
 
 ## Quick start
 
@@ -129,7 +129,17 @@ cross = compute_box_particle2_correlation(particles['LRG'], particles['ELG'], ed
 
 [examples/compute_covariance.py](examples/compute_covariance.py) combines them into the data vector and the covariance matrix of two tracers and their cross-correlation, for a toy survey. It takes less than three minutes on 4 CPU cores. The errors come from the jackknife, their correlations from galaxies drawn in small boxes, and the noise of the simulation is added. The method is explained in [doc/method.md](doc/method.md#covariance-matrix).
 
-The result is a covariance matrix of lsstypes, with the bins and the labels of the data. Parts of it are selected together with the data:
+The small boxes need the noise of the observed galaxies, which are fewer than those of the density corrected for incompleteness. `compute_effective_density` gives their density, the inverse of the shot noise of the power spectrum, with [jaxpower](https://github.com/adematti/jax-power):
+
+```python
+from hodax import compute_effective_density
+
+density = compute_effective_density({'data': data, 'randoms': randoms})  # in (h/Mpc)^3
+```
+
+[examples/draw_small_boxes.py](examples/draw_small_boxes.py) draws all the tracers in many boxes at these densities, for example the small boxes of AbacusSummit, and saves the covariance matrix of their correlation functions.
+
+The result of both scripts is a covariance matrix of lsstypes, with the bins and the labels of the data. Parts of it are selected together with the data:
 
 ```python
 import lsstypes

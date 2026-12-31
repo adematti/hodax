@@ -11,7 +11,7 @@ jax.config.update('jax_enable_x64', True)
 
 from cucount.numpy import Particles
 from hodax import (Candidates, Count2Table, Count3Table, Occupation, compute_box_particle2_correlation, compute_box_particle3_correlation, compute_correlation2, compute_correlation3,
-                   compute_count2_table, compute_count3_table, compute_density, compute_particle2_correlation, draw_galaxies, high_mass_quenched, zheng07)
+                   compute_count2_table, compute_count3_table, compute_density, compute_effective_density, compute_particle2_correlation, draw_galaxies, high_mass_quenched, zheng07)
 
 
 def get_candidates(nhalos=400, boxsize=60., max_nparticles=12, radius=0.5, dispersion=3., rates=(0.5, 1.), masses=(12., 12.5, 13., 13.5), seed=42):
@@ -341,3 +341,14 @@ def test_correlation3(tmp_path):
     table.write(tmp_path / 'table.h5')
     prediction = compute_correlation3(Count3Table.read(tmp_path / 'table.h5'), params, occupy_lrg)
     np.testing.assert_allclose(prediction, expected, atol=1e-10 * np.abs(expected).max())
+
+
+def test_effective_density():
+    """The effective density of galaxies with independent weights is sum(w)^2 / sum(w^2) / V, without a volume in input."""
+    pytest.importorskip('jaxpower')
+    rng, boxsize = np.random.default_rng(42), 1000.
+    positions = [rng.uniform(0., boxsize, (size, 3)) + [0., 0., 2000.] for size in [50000, 500000]]
+    weights = 1. / rng.choice([0.4, 0.9], size=50000)
+    density = compute_effective_density({'data': Particles(positions[0], weights), 'randoms': Particles(positions[1])})
+    # The cells at the edges are partly outside of the box
+    assert np.allclose(density, weights.sum()**2 / np.sum(weights**2) / boxsize**3, rtol=0.03)
