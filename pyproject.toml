@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hodax"
+version = "0.1.0"
+description = "Differentiable galaxy clustering from halo occupation distributions, with tabulated pair and triplet counts"
+authors = [{name = "Arnaud de Mattia"}]
+readme = "README.md"
+license = {text = "BSD-3-Clause"}
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "scipy",
+    "h5py",
+    "jax",
+    "cucount @ git+https://github.com/adematti/cucount",
+    "lsstypes @ git+https://github.com/adematti/lsstypes"]
+urls = {Repository = "https://github.com/adematti/hodax"}
+classifiers = ["Programming Language :: Python :: 3", "License :: OSI Approved :: BSD License"]
+
+[project.optional-dependencies]
+examples = ["desilike @ git+https://github.com/cosmodesi/desilike@refactor-jax", "emcee"]
+tests = ["pytest"]
+
+[tool.setuptools]
+packages = ["hodax"]

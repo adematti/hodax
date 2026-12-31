@@ -1,0 +1,260 @@
+"""Tables of pair and triplet counts against sums over all the candidates of toy boxes."""
+
+import dataclasses
+
+import jax
+import numpy as np
+import pytest
+from scipy import special
+
+jax.config.update('jax_enable_x64', True)
+
+from hodax import (Candidates, Occupation, compute_count2_table, compute_count3_table, compute_particle3_correlation, compute_particle2_correlation, high_mass_quenched, compute_correlation3,
+                   compute_correlation2, compute_density, read_table, write_table, zheng07)
+
+
+def get_candidates(nhalos=400, boxsize=60., max_nparticles=12, radius=0.5, dispersion=3., rates=(0.5, 1.), masses=(12., 12.5, 13., 13.5), seed=42):
+    """
+    Random halos of a few masses, with particles around them.
+
+    Parameters
+    ----------
+    nhalos : int, default=400
+    boxsize : float, default=60.
+    max_nparticles : int, default=12
+        The number of particles of a halo is lower than this one.
+    radius : float, default=0.5
+        Dispersion of the positions of the particles around the centre of their halo.
+    dispersion : float, default=3.
+        Dispersion of the displacements due to the velocities.
+    rates : tuple, default=(0.5, 1.)
+        Sampling rates of the halos.
+    masses : tuple, default=(12., 12.5, 13., 13.5)
+        Logarithm of the masses of the halos.
+    seed : int, default=42
+
+    Returns
+    -------
+    candidates : Candidates
+    """
+    rng = np.random.default_rng(seed)
+    nparticles, logmass, halo_weights = rng.integers(0, max_nparticles, nhalos), rng.choice(masses, nhalos), 1. / rng.choice(rates, nhalos)
+    halo = np.concatenate([np.arange(nhalos), np.repeat(np.arange(nhalos), nparticles)])
+    is_satellite = np.arange(len(halo)) >= nhalos
+    positions = rng.uniform(0., boxsize, (nhalos, 3))[halo] + is_satellite[:, None] * rng.normal(0., radius, (len(halo), 3))
+    return Candidates(positions=positions % boxsize, velocity_displacements=rng.normal(0., dispersion, len(halo)), is_satellite=is_satellite,
+                      weights=halo_weights[halo] * np.where(is_satellite, 1. / np.maximum(nparticles[halo], 1), 1.), logmass=logmass[halo], properties={},
+                      halo_id=rng.permutation(nhalos)[halo], halo_weights=halo_weights[halo], boxsize=boxsize)
+
+
+def occupy_lrg(params, logmass, properties):
+    """Occupation without conformity."""
+    return Occupation(params['amplitude'] * (logmass - 11.5), params['amplitude'] * 0.3 * (logmass - 11.8))
+
+
+def occupy_elg(params, logmass, properties):
+    """Occupation with conformity, also with the central galaxies of another tracer."""
+    return Occupation(params['amplitude'] * (14.5 - logmass), 0.1 * (logmass - 11.8), 2. * (logmass - 11.8), {'LRG': 0.7 * (logmass - 11.8)})
+
+
+def sum_pairs(candidates, positions, occupations, names, edges, pimax=None, ells=None):
+    """
+    Expected correlation function of two tracers, or of one if they have the same name, from a sum over all the pairs of candidates.
+
+    Parameters
+    ----------
+    candidates : Candidates
+    positions : array of shape (size, 3)
+        Positions with velocity bias.
+    occupations : dict
+        Occupation of the halo of each candidate by each tracer.
+    names : tuple of str
+        Names of the two tracers.
+    edges : array
+    pimax : float, optional
+    ells : tuple, optional
+
+    Returns
+    -------
+    correlation : array
+    """
+    # Probability of each state of a halo, given by its central galaxy, and mean number of satellites in this state
+    ncen = {name: occupation.ncen for name, occupation in occupations.items()}
+    ncen[None] = 1. - sum(ncen.values())
+    nsat = {name: {state: (occupation.nsat_others or {}).get(state, occupation.nsat) for state in ncen} for name, occupation in occupations.items()}
+    for name, occupation in occupations.items():
+        if occupation.nsat_conformity is not None: nsat[name][name] = occupation.nsat_conformity
+    mean1, mean2 = [np.where(candidates.is_satellite, sum(ncen[state] * nsat[name][state] for state in ncen), ncen[name]) for name in names]
+    weights, is_satellite, (name1, name2) = candidates.weights, candidates.is_satellite, names
+    pairs = np.outer(weights * mean1, weights * mean2)
+    # The galaxies of a same halo are correlated, and its sampling is weighted once
+    same_halo = candidates.halo_id[:, None] == candidates.halo_id[None]
+    mean = np.where(is_satellite[:, None], np.where(is_satellite, sum(ncen[state] * nsat[name1][state] * nsat[name2][state] for state in ncen), ncen[name2] * nsat[name1][name2]),
+                    ncen[name1] * nsat[name2][name1])
+    pairs[same_halo] = (np.outer(weights, weights) / candidates.halo_weights * mean)[same_halo]
+    np.fill_diagonal(pairs, 0.)
+
+    separation = np.abs(positions[:, None] - positions[None])
+    separation = np.minimum(separation, candidates.boxsize - separation)
+    distance = np.sqrt(np.sum((separation[..., :2] if ells is None else separation)**2, axis=-1))
+    norm = candidates.boxsize**3 / (np.sum(weights * mean1) * np.sum(weights * mean2))
+    if ells is None:
+        npairs = np.histogram(distance, bins=edges, weights=pairs * (separation[..., 2] < pimax))[0]
+        return npairs * norm / (np.pi * np.diff(edges**2)) - 2. * pimax
+    mu = separation[..., 2] / np.where(distance > 0., distance, 1.)
+    npairs = np.array([(2 * ell + 1) * np.histogram(distance, bins=edges, weights=pairs * special.eval_legendre(ell, mu))[0] for ell in ells])
+    return npairs * norm / (4. / 3. * np.pi * np.diff(edges**3)) - (np.array(ells) == 0)[:, None]
+
+
+@pytest.mark.parametrize('occupation', [occupy_lrg, occupy_elg])
+@pytest.mark.parametrize('statistic', [dict(pimax=15.), dict(ells=(0, 2, 4))])
+def test_correlation2(occupation, statistic, tmp_path):
+    """One tracer with velocity biases, with and without conformity, from a table read from disk."""
+    candidates, edges, mass_edges = get_candidates(), np.geomspace(0.1, 12., 7), np.arange(11.75, 14., 0.5)
+    table = compute_count2_table(candidates, edges, {'logmass': mass_edges}, {'logmass': mass_edges}, alpha_c=[0., 0.3], alpha_s=[0.5, 1.4, 2.], **statistic)
+    write_table(tmp_path / 'table.h5', table)
+    table = read_table(tmp_path / 'table.h5')
+    params = {'amplitude': 0.2}
+    expected = sum_pairs(candidates, candidates.get_positions(alpha_c=0.3, alpha_s=1.4), {'galaxies': occupation(params, candidates.logmass, {})}, ('galaxies', 'galaxies'), edges, **statistic)
+    np.testing.assert_allclose(compute_correlation2(table, params | {'alpha_c': 0.3, 'alpha_s': 1.4}, occupation), expected, rtol=1e-9)
+
+    # Derivatives, between the velocity biases of the table
+    params |= {'alpha_c': 0.2, 'alpha_s': 1.1}
+    jacobian, step = jax.jacfwd(compute_correlation2, argnums=1)(table, params, occupation), 1e-5
+    for name in params:
+        upper, lower = [compute_correlation2(table, params | {name: params[name] + sign * step}, occupation) for sign in [1, -1]]
+        np.testing.assert_allclose(jacobian[name], (upper - lower) / (2. * step), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize('statistic', [dict(pimax=15.), dict(ells=(0, 2))])
+def test_correlation2_fields(statistic):
+    """Two tracers in the same halos, and their cross-correlation."""
+    candidates, edges, mass_edges = get_candidates(), np.geomspace(0.1, 12., 7), np.arange(11.75, 14., 0.5)
+    table = compute_count2_table(candidates, edges, {'logmass': mass_edges}, {'logmass': mass_edges}, **statistic)
+    params, occupation = {'LRG': {'amplitude': 0.2}, 'ELG': {'amplitude': 0.1}}, {'LRG': occupy_lrg, 'ELG': occupy_elg}
+    occupations = {name: occupation[name](params[name], candidates.logmass, {}) for name in params}
+    correlations = compute_correlation2(table, params, occupation)
+    assert list(correlations) == [('LRG', 'LRG'), ('LRG', 'ELG'), ('ELG', 'ELG')]
+    for names, correlation in correlations.items():
+        np.testing.assert_allclose(correlation, sum_pairs(candidates, candidates.positions, occupations, names, edges, **statistic), rtol=1e-9)
+    np.testing.assert_allclose(correlations['LRG', 'LRG'], compute_correlation2(table, params['LRG'], occupy_lrg), rtol=1e-12)
+    selected = compute_correlation2(table, params, occupation, fields=[('LRG', 'ELG')])
+    assert list(selected) == [('LRG', 'ELG')]
+    np.testing.assert_allclose(selected['LRG', 'ELG'], correlations['LRG', 'ELG'], rtol=1e-12)
+    with pytest.raises(ValueError): compute_correlation2(table, params['LRG'], occupy_lrg, fields=[('LRG', 'LRG')])
+
+    # The ELG satellites depend on the central LRGs
+    densities = compute_density(table, params, occupation)
+    assert list(densities) == ['LRG', 'ELG']
+    lrg, elg = occupations['LRG'], occupations['ELG']
+    nsat = {'LRG': lrg.nsat, 'ELG': lrg.ncen * elg.nsat_others['LRG'] + elg.ncen * elg.nsat_conformity + (1. - lrg.ncen - elg.ncen) * elg.nsat}
+    for name, density in densities.items():
+        expected = np.sum(candidates.weights * np.where(candidates.is_satellite, nsat[name], occupations[name].ncen)) / candidates.boxsize**3
+        np.testing.assert_allclose(density, expected, rtol=1e-12)
+
+
+def test_density():
+    """Density, and number of satellites averaged over the masses of a cell."""
+    candidates, cell_edges = get_candidates(), {'logmass': np.arange(11.75, 14., 0.5)}
+    table = compute_count2_table(candidates, np.geomspace(0.1, 12., 7), cell_edges, cell_edges)
+    params = {'logM_cut': 12.3, 'logM1': 13., 'sigma': 0.4, 'alpha': 0.9, 'kappa': 0.5}
+    occupation = zheng07(params, candidates.logmass)
+    expected = np.sum(candidates.weights * np.where(candidates.is_satellite, occupation.nsat, occupation.ncen)) / candidates.boxsize**3
+    np.testing.assert_allclose(compute_density(table, params, zheng07), expected, rtol=1e-12)
+    width = 0.1
+    logmass = 12.7 + width * ((np.arange(10000) + 0.5) / 10000 - 0.5)
+    mean = np.average(zheng07(params, logmass, modulate_satellites=False).nsat, weights=10**logmass)
+    np.testing.assert_allclose(zheng07(params | {'width': width}, 12.7, modulate_satellites=False).nsat, mean, rtol=1e-6)
+
+
+def test_conformity():
+    """The satellites of a tracer do not depend on the central galaxies if their parameters are the same."""
+    params = {'logM_cut': 12.3, 'sigma': 0.3, 'gamma': 3., 'p_max': 0.2, 'Q': 100., 'logM1': 13., 'alpha': 0.8, 'kappa': 1.}
+    logmass = np.linspace(12., 14., 21)
+    occupation = high_mass_quenched(params | {'logM1_EL': 13.}, logmass)
+    np.testing.assert_allclose(occupation.nsat_conformity, occupation.nsat)
+    np.testing.assert_allclose(occupation.nsat_others['LRG'], occupation.nsat)
+    assert np.all(high_mass_quenched(params | {'logM1_EE': 12.5}, logmass).nsat_conformity >= occupation.nsat)
+    with pytest.raises(ValueError): zheng07({'logM_cut': 12.3, 'logM1': 13., 'sigma': 0.4, 'alpha': 0.9, 'kappa': 0.5, 'Bcent': 0.1}, logmass)
+
+
+def test_nodes():
+    """Occupation that depends on a secondary property, resolved by nodes."""
+    rng = np.random.default_rng(42)
+    candidates = get_candidates(nhalos=20000, boxsize=100., max_nparticles=3, radius=0.3, rates=(1.,), masses=(12.5,))
+    halo_property = rng.uniform(-0.5, 0.5, 20000)
+    candidates = dataclasses.replace(candidates, properties={'fenv': halo_property[candidates.halo_id]})
+    edges, mass_edges = np.geomspace(0.1, 10., 5), {'logmass': [12., 13.]}
+    table = compute_count2_table(candidates, edges, mass_edges, mass_edges, nodes={'fenv': np.linspace(-0.5, 0.5, 5)}, pimax=20.)
+
+    def occupation(params, logmass, properties):
+        ncen = 0.3 + 0.3 * properties['fenv'] + params['curvature'] * properties['fenv']**2
+        return Occupation(ncen, 0.8 * ncen)
+
+    for curvature in [0., 0.6]:
+        ncen, nsat = occupation({'curvature': curvature}, candidates.logmass, candidates.properties)[:2]
+        probabilities = candidates.weights * np.where(candidates.is_satellite, nsat, ncen)
+        # The random choice of the nodes leaves some noise
+        np.testing.assert_allclose(compute_density(table, {'curvature': curvature}, occupation), probabilities.sum() / candidates.boxsize**3, rtol=5e-3)
+        expected = compute_particle2_correlation(candidates, probabilities, edges, pimax=20.) + 40.
+        np.testing.assert_allclose(compute_correlation2(table, {'curvature': curvature}, occupation) + 40., expected, rtol=0.03)
+    with pytest.raises(ValueError): compute_count2_table(candidates, edges, mass_edges, mass_edges, nodes={'fenv': [-0.5, 0., 0.3]}, pimax=20.)
+
+
+def test_candidates():
+    """Changes of the candidates that keep the mean number of galaxies."""
+    candidates = get_candidates(nhalos=5000, rates=(1.,))
+    is_centre = ~candidates.is_satellite
+    candidates = dataclasses.replace(candidates, scale_radii=0.05 * is_centre, dispersions=3. * is_centre)
+    displacements = np.full(candidates.size, 1.5 * candidates.boxsize)
+    np.testing.assert_allclose(candidates.displace(displacements).displace(-displacements).positions, candidates.positions, atol=1e-9)
+    outer = candidates.add_outer_satellites(0.4)
+    has_particles = np.isin(candidates.halo_id, candidates.halo_id[candidates.is_satellite])
+    np.testing.assert_allclose(outer.weights[outer.is_satellite].sum(), 0.6 * np.sum(has_particles & is_centre) + 0.4 * is_centre.sum())
+    thinned = candidates.subsample((300, 600))
+    assert thinned.size < candidates.size
+    for is_satellite in [False, True]:
+        np.testing.assert_allclose(*[values.weights[values.is_satellite == is_satellite].sum() for values in [thinned, candidates]], rtol=0.15)
+    assert len(candidates.concatenate(candidates[is_centre]).positions) == candidates.size + is_centre.sum()
+
+
+def test_correlation3(tmp_path):
+    """Three-point correlation function against a sum over all the triplets."""
+    candidates, edges, ells, grid_size = get_candidates(nhalos=60, boxsize=40., max_nparticles=6, radius=1., rates=(1.,), masses=(12., 13., 13.5)), np.geomspace(0.5, 12., 5), (0, 1, 2, 3), 4
+    params = {'amplitude': 0.3}
+    ncen, nsat = occupy_lrg(params, candidates.logmass, {})[:2]
+    probabilities = candidates.weights * np.where(candidates.is_satellite, nsat, ncen)
+    axis = (np.arange(grid_size) + 0.5) * candidates.boxsize / grid_size
+    grid = np.stack(np.meshgrid(axis, axis, axis, indexing='ij'), axis=-1).reshape(-1, 3)
+
+    def sum_triplets(primaries, weights):
+        # Pairs, and triplets of three different particles, around the primaries
+        pairs, triplets = np.zeros(len(edges) - 1), np.zeros((len(ells),) + (len(edges) - 1,) * 2)
+        for primary, weight in zip(primaries, weights):
+            separation = candidates.positions - primary
+            separation -= candidates.boxsize * np.rint(separation / candidates.boxsize)
+            distance = np.sqrt(np.sum(separation**2, axis=-1))
+            selected = np.flatnonzero((distance >= edges[0]) & (distance < edges[-1]))
+            ibin, direction = np.digitize(distance[selected], edges) - 1, separation[selected] / distance[selected, None]
+            np.add.at(pairs, ibin, weight * probabilities[selected])
+            products = weight * np.outer(probabilities[selected], probabilities[selected])
+            np.fill_diagonal(products, 0.)
+            for ill, ell in enumerate(ells):
+                np.add.at(triplets[ill], (ibin[:, None], ibin[None]), (2 * ell + 1) * products * special.eval_legendre(ell, np.clip(direction @ direction.T, -1., 1.)))
+        return pairs, triplets
+
+    ngalaxies = probabilities.sum()
+    pairs, triplets = [value / ngalaxies for value in sum_triplets(candidates.positions, probabilities)]
+    uniform_pairs, uniform_triplets = sum_triplets(grid, np.full(len(grid), 1. / len(grid)))
+    nuniform = ngalaxies * 4. / 3. * np.pi * np.diff(edges**3) / candidates.boxsize**3
+    expected, excess = triplets - uniform_triplets, pairs - uniform_pairs
+    expected[0] -= np.outer(excess, nuniform) + np.outer(nuniform, excess)
+    expected /= np.outer(nuniform, nuniform)
+
+    direct = compute_particle3_correlation(candidates, probabilities, edges, ells=ells, grid_size=grid_size)
+    np.testing.assert_allclose(direct, expected, atol=1e-10 * np.abs(expected).max())
+    # The masses are on the nodes: the table is exact
+    table = compute_count3_table(candidates, edges, [12., 12.5, 13., 13.5], [12., 13., 13.5], np.arange(11.95, 13.7, 0.1), ells=ells, grid_size=grid_size)
+    write_table(tmp_path / 'table.h5', table)
+    prediction = compute_correlation3(read_table(tmp_path / 'table.h5'), params, occupy_lrg)
+    np.testing.assert_allclose(prediction, expected, atol=1e-10 * np.abs(expected).max())
