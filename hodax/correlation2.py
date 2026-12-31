@@ -21,6 +21,7 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
+from lsstypes import Count2, Count2Pole, Count2Poles, ObservableLeaf, ObservableTree, read
 from scipy import sparse, special
 
 
@@ -88,6 +89,84 @@ class Count2Table(NamedTuple):
     pimax: float
     ells: jax.Array
     boxsize: float
+
+    def write(self, filename):
+        """
+        Write the table. :func:`lsstypes.read` also reads the file.
+
+        Parameters
+        ----------
+        filename : str, Path
+
+        Notes
+        -----
+        The file is an :class:`lsstypes.ObservableTree`. Its branches, returned by ``tree.get(name)``, are:
+
+        - 'central_central', 'central_satellite' and 'satellite_satellite': pairs of candidates of different halos, with axes 'alpha_c' and 'alpha_s',
+          the velocity biases of the centrals and satellites, if they matter for the pair, 'label1', 'label2' and 'rp'. They are normalized by the
+          product of the weights of the two labels;
+        - 'same_halo_central_satellite' and 'same_halo_satellite_satellite': pairs of a same halo, with axes 'alpha_c' and 'alpha_s', 'cell' and 'rp';
+        - 'cells': weight, label, type, mass and secondary properties of each cell.
+
+        The counts are :class:`lsstypes.Count2`. For the multipoles, they are :class:`lsstypes.Count2Poles`, and the separation is 's'.
+        """
+        is_projected = self.ells is None
+        separation, bins = 'rp' if is_projected else 's', np.column_stack([self.edges[:-1], self.edges[1:]])
+
+        def get_counts(counts, names, norm=None, **coords):
+            coords = {name: np.asarray(getattr(self, name)) for name in names} | coords | {separation: bins.mean(axis=-1)}
+            kwargs = dict(norm=norm, coords=list(coords)) | coords | {f'{separation}_edges': bins}
+            if is_projected: return Count2(counts=counts[..., 0], **kwargs)
+            return Count2Poles([Count2Pole(counts=counts[..., ill], ell=ell, **kwargs) for ill, ell in enumerate(self.ells)])
+
+        label, cell, ncentral = np.arange(len(self.label_weight)), np.arange(len(self.cell_label)), self.central_counts.shape[1]
+        # An empty label has no count, whatever its normalization
+        label_weight = np.where(self.label_weight == 0., 1., self.label_weight)
+        norm = np.multiply.outer(label_weight, label_weight)[..., None]
+        central, satellite = slice(0, ncentral), slice(ncentral, None)
+        branches = {name: get_counts(counts, names, norm=norm[label1, label2], label1=label[label1], label2=label[label2])
+                    for name, counts, names, label1, label2 in [('central_central', self.central_counts, ['alpha_c'], central, central),
+                                                                ('central_satellite', self.central_satellite_counts, ['alpha_c', 'alpha_s'], central, satellite),
+                                                                ('satellite_satellite', self.satellite_counts, ['alpha_s'], satellite, satellite)]}
+        branches |= {'same_halo_central_satellite': get_counts(self.same_halo_central_satellite_counts, ['alpha_c', 'alpha_s'], cell=cell),
+                     'same_halo_satellite_satellite': get_counts(self.same_halo_satellite_counts, ['alpha_s'], cell=cell),
+                     'cells': ObservableLeaf(cell=cell, weight=self.cell_weight, label=self.cell_label, is_satellite=self.cell_is_satellite,
+                                             logmass=self.cell_logmass, **self.cell_properties, coords=['cell'])}
+        attrs = {'boxsize': self.boxsize} | ({'pimax': self.pimax} if is_projected else {})
+        ObservableTree(list(branches.values()), observables=list(branches), attrs=attrs).write(filename)
+
+    @classmethod
+    def read(cls, filename):
+        """
+        Read a table.
+
+        Parameters
+        ----------
+        filename : str, Path
+
+        Returns
+        -------
+        table : Count2Table
+        """
+        tree = read(filename)
+        central_satellite, cells = tree.get('central_satellite'), tree.get('cells')
+        is_projected = isinstance(central_satellite, Count2)
+        ells = None if is_projected else np.array(central_satellite.ells)
+
+        def get_counts(name):
+            poles = [tree.get(name)] if is_projected else [tree.get(name).get(ell) for ell in ells]
+            return np.stack([pole.values('counts') for pole in poles], axis=-1)
+
+        pole = central_satellite if is_projected else central_satellite.get(ells[0])
+        bins = pole.edges('rp' if is_projected else 's')
+        cell = {name: cells.values(name) for name in cells._values_names}
+        label_weight = np.bincount(cell['label'], weights=cell['weight'])
+        return cls(alpha_c=pole.coords('alpha_c'), alpha_s=pole.coords('alpha_s'), central_counts=get_counts('central_central'),
+                   central_satellite_counts=get_counts('central_satellite'), satellite_counts=get_counts('satellite_satellite'),
+                   same_halo_central_satellite_counts=get_counts('same_halo_central_satellite'),
+                   same_halo_satellite_counts=get_counts('same_halo_satellite_satellite'), label_weight=label_weight, cell_label=cell.pop('label'),
+                   cell_is_satellite=cell.pop('is_satellite'), cell_weight=cell.pop('weight'), cell_logmass=cell.pop('logmass'), cell_properties=cell,
+                   edges=np.append(bins[:, 0], bins[-1, 1]), pimax=tree.attrs.get('pimax', None), ells=ells, boxsize=tree.attrs['boxsize'])
 
 
 def _count2_to_correlation(npairs, ngalaxies1, ngalaxies2, edges, pimax, ells, boxsize):

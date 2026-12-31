@@ -9,12 +9,13 @@ References
 - Slepian and Eisenstein 2015, https://arxiv.org/abs/1506.02040
 """
 
-from functools import partial
+from functools import partial, reduce
 from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+from lsstypes import Count2, Count3, ObservableLeaf, ObservableTree, read
 
 
 class Count3Table(NamedTuple):
@@ -61,6 +62,73 @@ class Count3Table(NamedTuple):
     edges: jax.Array
     ells: jax.Array
     boxsize: float
+
+    def write(self, filename):
+        """
+        Write the table. :func:`lsstypes.read` also reads the file.
+
+        Parameters
+        ----------
+        filename : str, Path
+
+        Notes
+        -----
+        The file is an :class:`lsstypes.ObservableTree`. Its branches, returned by ``tree.get(name)``, are:
+
+        - 'count2': :class:`lsstypes.Count2` with axes 'label1', 'label2' and 's';
+        - 'count3': one :class:`lsstypes.Count3` for each order 'ells' of the Legendre polynomials, with axes 'label1', 'label2', 'label3', 's12'
+          and 's13';
+        - 'uniform_count2' and 'uniform_count3': the same around uniform positions, which replace 'label1';
+        - 'labels' and 'cells': weight of each label, type and mass of each cell;
+        - 'projection': matrix from the mean number of galaxies in the cells to the one of the labels.
+
+        The counts are normalized by the product of the weights of their labels.
+        """
+        label, cell, bins = np.arange(len(self.label_weight)), np.arange(len(self.cell_logmass)), np.column_stack([self.edges[:-1], self.edges[1:]])
+        # An empty label has no count, whatever its normalization
+        label_weight = np.where(self.label_weight == 0., 1., self.label_weight)
+
+        def get_counts(cls, counts, labels, separations):
+            norm = reduce(np.multiply.outer, [label_weight] * len(labels))[(Ellipsis,) + (None,) * len(separations)]
+            coords = dict.fromkeys(labels, label) | dict.fromkeys(separations, bins.mean(axis=-1))
+            return cls(counts=counts, norm=norm, coords=list(coords), **coords, **{f'{name}_edges': bins for name in separations})
+
+        def get_multipoles(counts, labels):
+            return ObservableTree([get_counts(Count3, counts[..., ill], labels, ['s12', 's13']) for ill in range(len(self.ells))], ells=[int(ell) for ell in self.ells])
+
+        branches = {'count2': get_counts(Count2, self.count2, ['label1', 'label2'], ['s']),
+                    'uniform_count2': get_counts(Count2, self.uniform_count2, ['label2'], ['s']),
+                    'count3': get_multipoles(self.count3, ['label1', 'label2', 'label3']),
+                    'uniform_count3': get_multipoles(self.uniform_count3, ['label2', 'label3']),
+                    'labels': ObservableLeaf(label=label, weight=self.label_weight, coords=['label']),
+                    'cells': ObservableLeaf(cell=cell, logmass=self.cell_logmass, is_satellite=self.cell_is_satellite, coords=['cell']),
+                    'projection': ObservableLeaf(label=label, cell=cell, projection=self.projection, coords=['label', 'cell'])}
+        ObservableTree(list(branches.values()), observables=list(branches), attrs={'boxsize': self.boxsize}).write(filename)
+
+    @classmethod
+    def read(cls, filename):
+        """
+        Read a table.
+
+        Parameters
+        ----------
+        filename : str, Path
+
+        Returns
+        -------
+        table : Count3Table
+        """
+        tree = read(filename)
+        pairs, cells, ells = tree.get('count2'), tree.get('cells'), np.array(tree.get('count3').ells)
+        bins = pairs.edges('s')
+
+        def get_multipoles(name):
+            return np.stack([tree.get(name).get(ell).values('counts') for ell in ells], axis=-1)
+
+        return cls(count2=pairs.values('counts'), count3=get_multipoles('count3'), uniform_count2=tree.get('uniform_count2').values('counts'),
+                   uniform_count3=get_multipoles('uniform_count3'), label_weight=tree.get('labels').values('weight'),
+                   projection=tree.get('projection').values('projection'), cell_is_satellite=cells.values('is_satellite'),
+                   cell_logmass=cells.values('logmass'), edges=np.append(bins[:, 0], bins[-1, 1]), ells=ells, boxsize=tree.attrs['boxsize'])
 
 
 def _count3_to_correlation(ngalaxies, pairs, triplets, uniform_pairs, uniform_triplets, edges, ells, boxsize):

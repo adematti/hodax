@@ -75,7 +75,7 @@ ELGs live in halos of low mass, which are numerous. `subsample` keeps the time a
 
 ## Format of the tables
 
-`write_table` saves a table as an [lsstypes](https://github.com/adematti/lsstypes) tree, in HDF5. The counts can also be read without hodax:
+`table.write(filename)` saves a table as an [lsstypes](https://github.com/adematti/lsstypes) tree, in HDF5. `Count2Table.read(filename)` and `Count3Table.read(filename)` read it back. The counts can also be read without hodax:
 
 ```python
 import lsstypes

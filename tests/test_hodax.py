@@ -10,7 +10,7 @@ from scipy import special
 jax.config.update('jax_enable_x64', True)
 
 from hodax import (Candidates, Occupation, compute_count2_table, compute_count3_table, compute_particle3_correlation, compute_particle2_correlation, high_mass_quenched, compute_correlation3,
-                   compute_correlation2, compute_density, read_table, write_table, zheng07)
+                   compute_correlation2, compute_density, Count2Table, Count3Table, zheng07)
 
 
 def get_candidates(nhalos=400, boxsize=60., max_nparticles=12, radius=0.5, dispersion=3., rates=(0.5, 1.), masses=(12., 12.5, 13., 13.5), seed=42):
@@ -112,8 +112,8 @@ def test_correlation2(occupation, statistic, tmp_path):
     """One tracer with velocity biases, with and without conformity, from a table read from disk."""
     candidates, edges, mass_edges = get_candidates(), np.geomspace(0.1, 12., 7), np.arange(11.75, 14., 0.5)
     table = compute_count2_table(candidates, edges, {'logmass': mass_edges}, {'logmass': mass_edges}, alpha_c=[0., 0.3], alpha_s=[0.5, 1.4, 2.], **statistic)
-    write_table(tmp_path / 'table.h5', table)
-    table = read_table(tmp_path / 'table.h5')
+    table.write(tmp_path / 'table.h5')
+    table = Count2Table.read(tmp_path / 'table.h5')
     params = {'amplitude': 0.2}
     expected = sum_pairs(candidates, candidates.get_positions(alpha_c=0.3, alpha_s=1.4), {'galaxies': occupation(params, candidates.logmass, {})}, ('galaxies', 'galaxies'), edges, **statistic)
     np.testing.assert_allclose(compute_correlation2(table, params | {'alpha_c': 0.3, 'alpha_s': 1.4}, occupation), expected, rtol=1e-9)
@@ -255,6 +255,6 @@ def test_correlation3(tmp_path):
     np.testing.assert_allclose(direct, expected, atol=1e-10 * np.abs(expected).max())
     # The masses are on the nodes: the table is exact
     table = compute_count3_table(candidates, edges, [12., 12.5, 13., 13.5], [12., 13., 13.5], np.arange(11.95, 13.7, 0.1), ells=ells, grid_size=grid_size)
-    write_table(tmp_path / 'table.h5', table)
-    prediction = compute_correlation3(read_table(tmp_path / 'table.h5'), params, occupy_lrg)
+    table.write(tmp_path / 'table.h5')
+    prediction = compute_correlation3(Count3Table.read(tmp_path / 'table.h5'), params, occupy_lrg)
     np.testing.assert_allclose(prediction, expected, atol=1e-10 * np.abs(expected).max())

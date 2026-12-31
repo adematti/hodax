@@ -23,7 +23,7 @@ First count the pairs of a simulation box, once. This example reads the halo and
 
 ```python
 import numpy as np
-from hodax import read_abacushod_candidates, compute_count2_table, write_table
+from hodax import read_abacushod_candidates, compute_count2_table
 
 zsnap, Omega_m = 0.8, 0.315
 efunc = np.sqrt(Omega_m * (1. + zsnap)**3 + 1. - Omega_m)
@@ -33,7 +33,7 @@ candidates = read_abacushod_candidates(directory, boxsize=2000., particle_mass=2
 table = compute_count2_table(candidates, edges=np.geomspace(0.1, 30., 13), pimax=40.,  # projected correlation function
                              label_edges={'logmass': np.arange(11., 15.6, 0.05)},  # masses at which the clustering is resolved
                              cell_edges={'logmass': np.arange(11., 15.6, 0.005)})  # finer masses, for the occupation
-write_table('table.h5', table)
+table.write('table.h5')
 ```
 
 Then predict the clustering of any HOD:
@@ -41,9 +41,9 @@ Then predict the clustering of any HOD:
 ```python
 import jax
 jax.config.update('jax_enable_x64', True)
-from hodax import read_table, compute_correlation2, compute_density, zheng07
+from hodax import Count2Table, compute_correlation2, compute_density, zheng07
 
-table = jax.device_put(read_table('table.h5'))
+table = jax.device_put(Count2Table.read('table.h5'))
 params = {'logM_cut': 12.75, 'logM1': 13.9, 'sigma': 0.16, 'alpha': 1.17, 'kappa': 0.12}
 wp = compute_correlation2(table, params, zheng07)
 density = compute_density(table, params, zheng07)  # in (h/Mpc)^3
