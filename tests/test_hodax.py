@@ -1,17 +1,19 @@
 """Tables of pair and triplet counts, drawn galaxies and measurements of a survey, against sums over all the particles of toy boxes."""
 
 import dataclasses
+from functools import partial
 
 import jax
 import numpy as np
 import pytest
-from scipy import special
+from scipy import integrate, special
 
 jax.config.update('jax_enable_x64', True)
 
 from cucount.numpy import Particles
 from hodax import (Candidates, Count2Table, Count3Table, Occupation, compute_box_particle2_correlation, compute_box_particle3_correlation, compute_correlation2, compute_correlation3,
-                   compute_count2_table, compute_count3_table, compute_density, compute_effective_density, compute_particle2_correlation, draw_galaxies, high_mass_quenched, zheng07)
+                   compute_count2_table, compute_count3_table, compute_density, compute_effective_density, compute_particle2_correlation, conditional_luminosity_function, draw_galaxies,
+                   high_mass_quenched, zheng07)
 
 
 def get_candidates(nhalos=400, boxsize=60., max_nparticles=12, radius=0.5, dispersion=3., rates=(0.5, 1.), masses=(12., 12.5, 13., 13.5), seed=42):
@@ -177,6 +179,31 @@ def test_conformity():
     np.testing.assert_allclose(occupation.nsat_others['LRG'], occupation.nsat)
     assert np.all(high_mass_quenched(params | {'logM1_EE': 12.5}, logmass).nsat_conformity >= occupation.nsat)
     with pytest.raises(ValueError): zheng07({'logM_cut': 12.3, 'logM1': 13., 'sigma': 0.4, 'alpha': 0.9, 'kappa': 0.5, 'Bcent': 0.1}, logmass)
+
+
+@pytest.mark.parametrize('magnitudes', [(-np.inf, -21.), (-21., -20.)])
+def test_conditional_luminosity_function(magnitudes):
+    """Numbers of galaxies in an interval of magnitude against integrals over the luminosity, and derivatives."""
+    params = {'mag0': -20., 'logM1': 11.2, 'gamma1': 3., 'gamma2': 0.25, 'sigma': 0.16, 'alpha': -1.2, 'b0': -1.2, 'b1': 1.5, 'b2': -0.2}
+    logmass = np.linspace(11.5, 15., 8)
+    occupation = conditional_luminosity_function(params, logmass, magnitudes=magnitudes)
+    # Logarithms of luminosities in units of L0. Nothing is brighter than 100 L0
+    upper, lower = [min((params['mag0'] - magnitude) / 2.5, 2.) for magnitude in magnitudes]
+    for x, ncen, nsat in zip(logmass - params['logM1'], occupation.ncen, occupation.nsat):
+        mean, logphi = np.log10(10**(3. * x) / (1. + 10**x)**2.75), -1.2 + 1.5 * (x - 0.8) - 0.2 * (x - 0.8)**2
+        centrals = integrate.quad(lambda logl: np.exp(-((logl - mean) / 0.16)**2 / 2.) / (np.sqrt(2. * np.pi) * 0.16), lower, upper, epsabs=1e-12, limit=200)[0]
+        satellites = integrate.quad(lambda ratio: ratio**-1.2 * np.exp(-ratio**2), 10**(lower - mean) / 0.562, min(10**(upper - mean) / 0.562, 10.), epsabs=1e-12, limit=200)[0]
+        np.testing.assert_allclose([ncen, nsat], [centrals, 10**logphi * satellites], rtol=1e-5, atol=1e-7)
+
+    # The bins of magnitude add up, and a part of their galaxies may be missing
+    middle = magnitudes[1] - 0.7
+    bins = [conditional_luminosity_function(params | {'f_cen': 0.8, 'f_sat': 0.5}, logmass, magnitudes=limits) for limits in [(magnitudes[0], middle), (middle, magnitudes[1])]]
+    np.testing.assert_allclose(sum(np.stack(one[:2]) for one in bins), [0.8 * occupation.ncen, 0.5 * occupation.nsat], atol=1e-9)
+    function, step = partial(conditional_luminosity_function, magnitudes=magnitudes), 1e-5
+    jacobian = jax.jacfwd(lambda params: jax.numpy.stack(function(params, logmass)[:2]))(params)
+    for name in params:
+        upper, lower = [np.stack(function(params | {name: params[name] + sign * step}, logmass)[:2]) for sign in [1, -1]]
+        np.testing.assert_allclose(jacobian[name], (upper - lower) / (2. * step), rtol=1e-5, atol=1e-7)
 
 
 def test_nodes():

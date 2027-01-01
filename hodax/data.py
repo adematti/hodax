@@ -17,8 +17,9 @@ def compute_particle2_correlation(*data_randoms, edges, pimax=40., jackknife=Non
         Edges of the bins in rp, or in s for the multipoles, in Mpc/h.
     pimax : float, default=40.
         Maximum line-of-sight separation of the projected correlation function, in Mpc/h. None for the multipoles.
-    jackknife : dict, optional
+    jackknife : dict, cucount.numpy.SplitAttrs, optional
         Options of :class:`cucount.utils.KMeansSubsampler`, which divides the survey in regions for the jackknife errors, e.g. ``{'nsplits': 100}`` for 100 regions of the sky.
+        For regions shared by several measurements, ``SplitAttrs(mode='jackknife', nsplits=100)`` if the region of each particle is in its ``splits``.
         The default is without errors.
     wattrs : cucount.numpy.WeightAttrs, optional
         Weights of the pairs of galaxies, e.g. from their bitwise weights or their angular separation, against fibre collisions.
@@ -53,7 +54,8 @@ def compute_particle2_correlation(*data_randoms, edges, pimax=40., jackknife=Non
     if wattrs is None: wattrs = WeightAttrs()
     kwargs = dict(battrs=battrs, backend=backend, tuning={} if nthreads is None else {'nthreads': nthreads})
     data, randoms = [[particles[name] for particles in data_randoms] for name in ['data', 'randoms']]
-    if jackknife is not None:
+    if isinstance(jackknife, SplitAttrs): kwargs['spattrs'] = jackknife
+    elif jackknife is not None:
         from cucount.utils import KMeansSubsampler
         # The regions have similar numbers of galaxies, of all the tracers together
         subsampler = KMeansSubsampler(Particles.concatenate(data), wattrs=wattrs, **({'mode': 'angular', 'nside': 512, 'random_state': 42} | jackknife))

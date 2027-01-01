@@ -4,6 +4,7 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.scipy.special import erf, erfc
 
 
@@ -29,16 +30,16 @@ class Occupation(NamedTuple):
     nsat_others: dict = None
 
 
-def _shift_masses(params, properties):
-    # Assembly bias shifts the threshold mass by the first parameter times the property, and the satellite masses by the second one
-    logM_cut, shift_satellite = params['logM_cut'], 0.
+def _get_mass_shifts(params, properties):
+    # Assembly bias shifts the characteristic mass of the centrals by the first parameter times the property, and that of the satellites by the second one
+    shift_central, shift_satellite = 0., 0.
     for name, central, satellite in [('deltac', 'Acent', 'Asat'), ('fenv', 'Bcent', 'Bsat')]:
         if properties is None or name not in properties:
             if central in params or satellite in params: raise ValueError(f'{central} and {satellite} need the halo property {name}')
         else:
-            logM_cut = logM_cut + params.get(central, 0.) * properties[name]
+            shift_central = shift_central + params.get(central, 0.) * properties[name]
             shift_satellite = shift_satellite + params.get(satellite, 0.) * properties[name]
-    return logM_cut, shift_satellite
+    return shift_central, shift_satellite
 
 
 def _power_law_satellites(logmass, logM_cut, logM1, alpha, kappa, width=None):
@@ -77,7 +78,8 @@ def zheng07(params, logmass, properties=None, modulate_satellites=True):
     -------
     occupation : Occupation
     """
-    logM_cut, shift_satellite = _shift_masses(params, properties)
+    shift_central, shift_satellite = _get_mass_shifts(params, properties)
+    logM_cut = params['logM_cut'] + shift_central
     ncen = 0.5 * erfc((logM_cut - logmass) / (jnp.sqrt(2.) * params['sigma']))
     nsat = _power_law_satellites(logmass, logM_cut, params['logM1'] + shift_satellite, params['alpha'], params['kappa'], width=params.get('width'))
     if modulate_satellites:
@@ -106,7 +108,8 @@ def high_mass_quenched(params, logmass, properties=None):
     -------
     occupation : Occupation
     """
-    logM_cut, shift_satellite = _shift_masses(params, properties)
+    shift_central, shift_satellite = _get_mass_shifts(params, properties)
+    logM_cut = params['logM_cut'] + shift_central
     reduced = (logmass - logM_cut) / params['sigma']
     gaussian = jnp.exp(-reduced**2 / 2.) / (jnp.sqrt(2. * jnp.pi) * params['sigma'])
     ncen = (params['p_max'] - 1. / params['Q']) * gaussian * (1. + erf(params['gamma'] * reduced / jnp.sqrt(2.)))
@@ -118,3 +121,55 @@ def high_mass_quenched(params, logmass, properties=None):
     nsat_conformity = get_satellites(params.get('logM1_EE', params['logM1']), params.get('alpha_EE', params['alpha']))
     nsat_others = {tracer: get_satellites(params[name], params['alpha']) for tracer, name in {'LRG': 'logM1_EL', 'QSO': 'logM1_EQ'}.items() if name in params}
     return Occupation(ncen, nsat, nsat_conformity, nsat_others or None)
+
+
+def conditional_luminosity_function(params, logmass, properties=None, magnitudes=(-np.inf, -20.)):
+    """
+    Occupation of the galaxies in an interval of absolute magnitude, from the conditional luminosity function of Cacciato et al. 2013 (arXiv:1207.0503).
+
+    The parameters describe the galaxies of all magnitudes. Samples of different magnitudes are different tracers for :func:`compute_correlation2` and :func:`compute_density`,
+    with the same parameters, and the limits of the sample given by :func:`functools.partial`. A halo then has one central galaxy at most, in one of the samples.
+
+    Parameters
+    ----------
+    params : dict
+        Parameters of the conditional luminosity function:
+
+        - 'mag0', 'logM1', 'gamma1', 'gamma2': the mean luminosity of the centrals is a double power law of the halo mass M, L0 (M / M1)^gamma1 / (1 + M / M1)^(gamma1 - gamma2),
+          with 'mag0' the absolute magnitude of L0;
+        - 'sigma': scatter of the luminosity of the centrals at fixed halo mass, in log10;
+        - 'alpha', 'b0', 'b1', 'b2': the number of satellites per unit of luminosity is phi / Ls (L / Ls)^alpha exp(-(L / Ls)^2), with log10(phi) = b0 + b1 x + b2 x^2 and x = log10(M) - 12;
+        - 'satellite_luminosity': ratio of Ls to the mean luminosity of the centrals (default: 0.562);
+        - 'f_cen', 'f_sat': fractions of the centrals and satellites of the interval that belong to the sample, for example because of a selection in colour (default: 1).
+
+        The assembly bias parameters are those of :func:`zheng07`: they shift the halo mass at which the luminosity function of the centrals or of the satellites is taken.
+    logmass : array
+        Logarithm (base 10) of the halo mass, in Msun/h.
+    properties : dict, optional
+        Secondary properties of the halos, 'deltac' and 'fenv', ranked in [-0.5, 0.5].
+    magnitudes : tuple, default=(-inf, -20.)
+        Absolute magnitudes of the brightest and faintest galaxies of the sample, with the units of 'mag0'.
+
+    Returns
+    -------
+    occupation : Occupation
+    """
+    def get_central_magnitude(logmass):
+        x = logmass - params['logM1']
+        return params['mag0'] - 2.5 * (params['gamma1'] * x - (params['gamma1'] - params['gamma2']) * jnp.logaddexp(0., x * jnp.log(10.)) / jnp.log(10.))
+
+    shift_central, shift_satellite = _get_mass_shifts(params, properties)
+    # No galaxy is brighter than -30. An infinite limit would have undefined gradients.
+    bright, faint = max(magnitudes[0], -30.), magnitudes[1]
+    central_magnitude = get_central_magnitude(logmass - shift_central)
+    ncen_bright, ncen_faint = [0.5 * erfc((central_magnitude - magnitude) / (jnp.sqrt(2.) * 2.5 * params['sigma'])) for magnitude in [bright, faint]]
+
+    logmass_satellite = logmass - shift_satellite
+    satellite_magnitude = get_central_magnitude(logmass_satellite) - 2.5 * jnp.log10(params.get('satellite_luminosity', 0.562))
+    # Integral over log(L / Ls) with the Gauss-Legendre quadrature. There is no satellite above 4 Ls
+    lower, upper = [jnp.minimum(-0.4 * jnp.log(10.) * (magnitude - satellite_magnitude), jnp.log(4.)) for magnitude in [faint, bright]]
+    nodes, weights = np.polynomial.legendre.leggauss(24)
+    logluminosity = (upper + lower)[..., None] / 2. + (upper - lower)[..., None] / 2. * nodes
+    integral = (upper - lower) / 2. * jnp.sum(weights * jnp.exp((params['alpha'] + 1.) * logluminosity - jnp.exp(2. * logluminosity)), axis=-1)
+    nsat = 10.**(params['b0'] + params['b1'] * (logmass_satellite - 12.) + params['b2'] * (logmass_satellite - 12.)**2) * integral
+    return Occupation(params.get('f_cen', 1.) * (ncen_faint - ncen_bright), params.get('f_sat', 1.) * nsat)

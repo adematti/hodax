@@ -60,6 +60,7 @@ For another simulation, build the [`Candidates`](hodax/candidates.py) from the p
 |---|---|---|
 | `zheng07` | LRGs, QSOs, magnitude-limited samples ([Zheng et al. 2007](https://arxiv.org/abs/astro-ph/0703457)) | `logM_cut`, `sigma`, `logM1`, `alpha`, `kappa` |
 | `high_mass_quenched` | ELGs ([Alam et al. 2020](https://arxiv.org/abs/1910.05095)) | the same, and `gamma`, `p_max`, `Q`, `A_s`; `logM1_EE`, `alpha_EE`, `logM1_EL`, `logM1_EQ` for conformity |
+| `conditional_luminosity_function` | samples in bins of absolute magnitude, all with the same parameters ([Cacciato et al. 2013](https://arxiv.org/abs/1207.0503)) | `mag0`, `logM1`, `gamma1`, `gamma2`, `sigma`, `alpha`, `b0`, `b1`, `b2`; `satellite_luminosity`; `f_cen`, `f_sat` for incomplete samples |
 
 An occupation is any JAX function of `(params, logmass, properties)` that returns an `Occupation`. For example, for a power law without threshold:
 
